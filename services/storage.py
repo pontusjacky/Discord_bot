@@ -24,8 +24,13 @@ class Storage(Protocol):
 
 
 def filter_by_area(places: list[Place], area: str) -> list[Place]:
-    area = area.strip().replace("台", "臺")
-    return [p for p in places if area in p.address.replace("台", "臺") or area in p.name.replace("台", "臺")]
+    """依地區或關鍵字篩選：比對地址、店名、關鍵字（台/臺 視為相同，不分大小寫）。"""
+    q = area.strip().replace("台", "臺").lower()
+
+    def hay(p: Place) -> str:
+        return f"{p.address} {p.name} {p.keywords}".replace("台", "臺").lower()
+
+    return [p for p in places if q in hay(p)]
 
 
 def pick_random(places: list[Place], area: str | None = None) -> Place | None:

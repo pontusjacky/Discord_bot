@@ -37,3 +37,29 @@ def test_rows_to_places_keeps_numeric_text_as_str():
     assert places[0].address == "819666"
     assert places[0].message_id == 1519189110844035172  # 19 位數不失真
     assert filter_by_area(places, "台北") == []  # 不再 AttributeError
+
+
+def test_old_rows_without_source_columns_still_load():
+    from services.storage import rows_to_places
+    old_header = ["name", "address", "place_id", "url", "author", "message_id", "added_at"]
+    places = rows_to_places([old_header, ["店", "台北", "pid", "u", "a", "123", "t"]])
+    assert places[0].source_url == "" and places[0].message_id == 123
+
+
+def test_from_candidate_records_source():
+    from models import PlaceCandidate, Place
+    p = Place.from_candidate(PlaceCandidate("店", "addr", "pid", "u"), "a", 1,
+                             source_url="https://www.instagram.com/p/X/", message_link="https://discord.com/channels/1/2/3")
+    assert (p.source_type, p.source_url, p.message_link) == ("instagram", "https://www.instagram.com/p/X/",
+                                                             "https://discord.com/channels/1/2/3")
+
+
+def test_keywords_join_and_search():
+    from models import Place, PlaceCandidate, join_keywords
+    assert join_keywords(["拉麵店", " 沾麵 ", "", "拉麵店", "豚骨"]) == "拉麵店、沾麵、豚骨"
+    p = Place.from_candidate(PlaceCandidate("麵や壹", "新北市板橋區", "pid", "u", category="拉麵店"), "a", 1,
+                             extra_keywords=["沾麵", "豚骨魚介"])
+    assert p.keywords == "拉麵店、沾麵、豚骨魚介"
+    assert filter_by_area([p], "沾麵") == [p]
+    assert filter_by_area([p], "板橋") == [p]
+    assert filter_by_area([p], "咖啡") == []

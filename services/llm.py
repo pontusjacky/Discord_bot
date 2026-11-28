@@ -21,7 +21,13 @@ from models import PlaceQuery
 
 log = logging.getLogger(__name__)
 
-RETRIES = 2  # 5xx 時重試次數
+RETRIES = 2  # 5xx / 429 時重試次數
+RATE_LIMIT_WAIT = 30  # 429 時等幾秒
+REQUEST_TIMEOUT_MS = 30_000  # 單次 Gemini 請求逾時
+
+
+class QuotaExceeded(Exception):
+    """Gemini 每日額度用完：重試沒用，要等隔天或換模型 / 升級方案。"""
 
 SOCIAL_URL_RE = re.compile(
     r"https?://(?:www\.)?(?:"
@@ -47,6 +53,7 @@ SYSTEM_PROMPT = """你在協助朋友群組整理「想去的地點」。成員�
 - 貼文介紹多個地點且成員沒指定時，全部列出。
 - 帳號名稱本身常常就是店名（例如 @xxx_cafe），可以當作線索。
 - name 填店名或景點名；city 填城市或地區，不確定就留空字串。不要輸出地址。
+- keywords：2～5 個繁體中文短關鍵字，描述這個地點的類型與特色（例如「拉麵」「沾麵」「夜景」「親子」「甜點」），取自貼文與對話，不要放店名和城市。
 - 看不出具體地點（例如抓不到貼文內容、成員也沒提店名）時，回傳空陣列，不要猜。"""
 
 OUTPUT_SCHEMA = {
@@ -56,8 +63,12 @@ OUTPUT_SCHEMA = {
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"name": {"type": "string"}, "city": {"type": "string"}},
-                "required": ["name", "city"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "city": {"type": "string"},
+                    "keywords": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["name", "city", "keywords"],
                 "additionalProperties": False,
             },
         }
@@ -66,7 +77,46 @@ OUTPUT_SCHEMA = {
     "additionalProperties": False,
 }
 
-_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.I)
+MAX_SUGGESTIONS = 10
+
+SUGGEST_PROMPT = """你在協助朋友群組整理「想去的地點」。下面這則訊息之前判斷不出、或在 Google 地圖查不到是哪個地點，
+現在由成員手動確認，所以請你**放寬標準**，列出最可能的候選地點，讓成員從中挑選。
+
+可用的資訊：貼文摘要（可能抓不到）、貼連結的訊息、前後對話、其他線索（例如 Google Maps 連結裡的地名）。
+
+規則：
+- 每個 name 都必須是**單一**店家或景點。絕對不可以填清單名稱、主題或分類（例如「拉麵百名店」「台北牛肉麵百名店」「必吃甜點」都不行）。
+- 貼文內容裡有寫出店名時：把提到的店家全部列出，最多 10 個。
+- 貼文內容沒寫出店名（只有標題或主題）時：依主題與城市推測最有可能的知名店家，列 5 個。
+- 即使不太確定也可以列，但要是真實存在、能在 Google 地圖找到的地點。
+- name 填店名或景點名，盡量用 Google 地圖上會出現的寫法；city 填城市或地區，不確定留空字串。
+- reason 用一句繁體中文說明為什麼猜這個（例如「貼文帳號名稱」「對話提到板橋」）。
+- keywords：2～5 個繁體中文短關鍵字，描述類型與特色，不要放店名和城市。
+- 真的完全沒有線索時才回傳空陣列。"""
+
+SUGGEST_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "places": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "city": {"type": "string"},
+                    "reason": {"type": "string"},
+                    "keywords": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["name", "city", "reason", "keywords"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["places"],
+    "additionalProperties": False,
+}
+
+_META_TAG_RE =re.compile(r"<meta\b[^>]*>", re.I)
 _ATTR_RE = re.compile(r'(property|name|content)\s*=\s*"([^"]*)"|(property|name|content)\s*=\s*\'([^\']*)\'', re.I)
 
 
@@ -118,6 +168,12 @@ def build_prompt(previews: dict[str, dict[str, str]], context: list[ContextMessa
     return "\n\n".join(parts)
 
 
+def is_daily_quota(message: str) -> bool:
+    """429 是「每日額度用完」（等幾小時）還是「每分鐘太頻繁」（等幾秒）。"""
+    m = message.lower()
+    return "per day" in m or "perday" in m or bool(re.search(r"retry in \d+h", m))
+
+
 def parse_llm_output(text: str) -> list[PlaceQuery]:
     """解析 LLM 回傳的 JSON。純函式，方便測試。"""
     data = json.loads(text)
@@ -125,7 +181,9 @@ def parse_llm_output(text: str) -> list[PlaceQuery]:
     for item in data.get("places", []):
         name = (item.get("name") or "").strip()
         if name:
-            out.append(PlaceQuery(name=name, city=(item.get("city") or "").strip()))
+            kws = [k.strip() for k in item.get("keywords") or [] if isinstance(k, str) and k.strip()]
+            out.append(PlaceQuery(name=name, city=(item.get("city") or "").strip(), keywords=kws[:5],
+                                  reason=(item.get("reason") or "").strip()))
     return out
 
 
@@ -133,7 +191,8 @@ class LLMService:
     """使用 Google Gemini。"""
 
     def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite"):
-        self._client = genai.Client(api_key=api_key)
+        # 一定要設逾時：沒設的話 Google 不回應就會永遠卡住（單位：毫秒）
+        self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self._model = model
 
     async def fetch_preview(self, url: str) -> dict[str, str]:
@@ -156,11 +215,21 @@ class LLMService:
             log.info("抓不到貼文內容，只用文字判斷")
         return await self._ask(build_prompt(previews, context))
 
-    async def _ask(self, content: str) -> list[PlaceQuery]:
+    async def suggest_places(self, urls: list[str], context: list[ContextMessage],
+                             hints: list[str] | None = None) -> list[PlaceQuery]:
+        """給 !fix 用：判斷不出來的訊息，請 AI 放寬標準列出最多 5 個候選（附理由），讓使用者選。"""
+        previews = {url: await self.fetch_preview(url) for url in urls[:3]}
+        content = build_prompt(previews, context)
+        if hints:
+            content += "\n\n【其他線索】\n" + "\n".join(f"- {h}" for h in hints)
+        return (await self._ask(content, SUGGEST_PROMPT, SUGGEST_SCHEMA))[:MAX_SUGGESTIONS]
+
+    async def _ask(self, content: str, system: str = SYSTEM_PROMPT,
+                   schema: dict = OUTPUT_SCHEMA) -> list[PlaceQuery]:
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
+            system_instruction=system,
             response_mime_type="application/json",
-            response_json_schema=OUTPUT_SCHEMA,
+            response_json_schema=schema,
             temperature=0,
         )
         response = None
@@ -175,12 +244,25 @@ class LLMService:
                     log.warning("Gemini 伺服器錯誤 code=%s，重試 %d 次仍失敗", e.code, RETRIES)
                     return []
                 await asyncio.sleep(2 * attempt)
-            except errors.ClientError as e:  # 4xx：Key 錯誤、模型名稱錯誤、額度用完 → 重試沒用
+            except errors.ClientError as e:
+                if e.code == 429 and is_daily_quota(str(e.message)):
+                    log.warning("Gemini 每日額度已用完（模型 %s）", self._model)
+                    raise QuotaExceeded(self._model) from e
+                if e.code == 429 and attempt <= RETRIES:  # 太頻繁（免費額度每分鐘有上限）：等一下再試
+                    log.info("Gemini 429 太頻繁，%d 秒後重試", RATE_LIMIT_WAIT)
+                    await asyncio.sleep(RATE_LIMIT_WAIT)
+                    continue
+                # 其他 4xx：Key 錯誤、模型名稱錯誤、額度用完 → 重試沒用
                 log.warning("Gemini 請求被拒 code=%s：%s", e.code, e.message)
                 return []
             except errors.APIError as e:
                 log.warning("Gemini 呼叫失敗 code=%s", e.code)
                 return []
+            except (asyncio.TimeoutError, TimeoutError) as e:  # 逾時當成暫時性錯誤重試
+                if attempt > RETRIES:
+                    log.warning("Gemini 逾時，重試 %d 次仍失敗", RETRIES)
+                    return []
+                log.info("Gemini 逾時（%s），重試", type(e).__name__)
 
         try:
             return parse_llm_output(response.text or "")

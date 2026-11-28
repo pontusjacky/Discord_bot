@@ -4,11 +4,12 @@ from services.llm import ContextMessage, build_prompt, find_social_urls, parse_l
 
 
 def test_parse_llm_output():
-    raw = json.dumps({"places": [{"name": "阿宗麵線", "city": "台北"}, {"name": "  ", "city": ""},
+    raw = json.dumps({"places": [{"name": "阿宗麵線", "city": "台北", "keywords": ["麵線", " "]}, {"name": "  ", "city": ""},
                                  {"name": "某咖啡", "city": ""}]})
     out = parse_llm_output(raw)
     assert [(q.name, q.city) for q in out] == [("阿宗麵線", "台北"), ("某咖啡", "")]
     assert out[0].as_text() == "阿宗麵線 台北"
+    assert out[0].keywords == ["麵線"] and out[1].keywords == []
 
 
 def test_parse_llm_output_empty():
@@ -53,3 +54,11 @@ def test_build_prompt_includes_preview_target_and_context():
     assert "【貼連結的訊息】\n小華：" in prompt
     assert "週末要去台中" in prompt and "第二張那間" in prompt
     assert prompt.index("週末要去台中") < prompt.index("第二張那間")  # 由舊到新
+
+
+def test_is_daily_quota():
+    from services.llm import is_daily_quota
+    daily = ("Quota exceeded for metric: generate_content_free_tier_requests, limit: 20, "
+             "description: Generate content requests per day limit exceeded on Free Tier. Please retry in 14h9m30s.")
+    assert is_daily_quota(daily)
+    assert not is_daily_quota("Resource exhausted. Please retry in 21.5s.")

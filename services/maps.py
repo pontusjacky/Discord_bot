@@ -17,8 +17,10 @@ log = logging.getLogger(__name__)
 
 PLACES_BASE = "https://places.googleapis.com/v1"
 # 一定要設 field mask，只拿必要欄位，避免落入較貴的計價等級
-DETAILS_FIELD_MASK = "id,displayName,formattedAddress,googleMapsUri"
-SEARCH_FIELD_MASK = "places.id,places.displayName,places.formattedAddress,places.googleMapsUri"
+DETAILS_FIELD_MASK = "id,displayName,formattedAddress,googleMapsUri,primaryTypeDisplayName"
+SEARCH_FIELD_MASK = (
+    "places.id,places.displayName,places.formattedAddress,places.googleMapsUri,places.primaryTypeDisplayName"
+)
 
 MAPS_URL_RE = re.compile(
     r"https?://(?:maps\.app\.goo\.gl/[\w-]+|goo\.gl/maps/[\w-]+|"
@@ -168,4 +170,5 @@ def _to_candidate(p: dict) -> PlaceCandidate | None:
         address=p.get("formattedAddress", ""),
         place_id=pid,
         url=p.get("googleMapsUri") or f"https://www.google.com/maps/place/?q=place_id:{pid}",
+        category=(p.get("primaryTypeDisplayName") or {}).get("text", ""),
     )
