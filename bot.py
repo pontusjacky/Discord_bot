@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import pkgutil
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 import discord
 from discord.ext import commands
@@ -25,6 +27,11 @@ class PlacesBot(commands.Bot):
         self.maps = MapsService(config.google_maps_api_key, config.places_language) if config.google_maps_api_key else None
         self.llm = LLMService(config.llm_api_key, config.llm_model) if config.llm_api_key else None
         if config.sheet_id:
+            if not Path(config.service_account_file).exists():
+                raise RuntimeError(
+                    f"找不到服務帳號金鑰檔：{config.service_account_file}\n"
+                    "請放到 Key/service_account.json，或在 .env 修改 GOOGLE_SERVICE_ACCOUNT_FILE"
+                )
             self.storage: Storage = SheetsStorage(config.service_account_file, config.sheet_id)
         else:
             self.storage = MemoryStorage()
@@ -53,7 +60,17 @@ class PlacesBot(commands.Bot):
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # 同時輸出到終端機與 logs/bot.log（單檔 1MB、保留 3 份）
+    log_dir = Path(__file__).resolve().parent / "logs"
+    log_dir.mkdir(exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(),
+            RotatingFileHandler(log_dir / "bot.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"),
+        ],
+    )
     config = load_config()
     bot = PlacesBot(config)
     bot.run(config.discord_token, log_handler=None)

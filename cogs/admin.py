@@ -5,6 +5,8 @@ import time
 
 from discord.ext import commands
 
+from cogs.errors import NotAdmin, require_bot_channel
+
 
 async def _is_admin(ctx: commands.Context) -> bool:
     if await ctx.bot.is_owner(ctx.author):
@@ -19,7 +21,10 @@ class Admin(commands.Cog):
         self.started = time.monotonic()
 
     async def cog_check(self, ctx: commands.Context) -> bool:
-        return await _is_admin(ctx)
+        require_bot_channel(ctx)
+        if not await _is_admin(ctx):
+            raise NotAdmin()
+        return True
 
     @commands.command(name="reload")
     async def reload(self, ctx: commands.Context, name: str) -> None:

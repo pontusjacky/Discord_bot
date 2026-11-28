@@ -1,6 +1,6 @@
 import json
 
-from services.llm import parse_llm_output
+from services.llm import ContextMessage, build_prompt, find_social_urls, parse_llm_output, parse_og_meta
 
 
 def test_parse_llm_output():
@@ -13,3 +13,43 @@ def test_parse_llm_output():
 
 def test_parse_llm_output_empty():
     assert parse_llm_output('{"places": []}') == []
+
+
+def test_find_social_urls_posts_and_reels_only():
+    text = ("看這個 https://www.instagram.com/p/DAbc123/?igsh=xyz 還有 "
+            "https://instagram.com/reel/Cxyz_9/ 和 https://www.instagram.com/someshop/ "
+            "跟 https://maps.app.goo.gl/abc")
+    assert find_social_urls(text) == [
+        "https://www.instagram.com/p/DAbc123/?igsh=xyz",
+        "https://instagram.com/reel/Cxyz_9/",
+    ]
+
+
+def test_find_social_urls_threads():
+    text = "https://www.threads.com/@foodie.tw/post/DBx1yZ?xmt=abc 跟 https://threads.net/@a_b/post/C9 還有 https://www.threads.com/@foodie.tw"
+    assert find_social_urls(text) == [
+        "https://www.threads.com/@foodie.tw/post/DBx1yZ?xmt=abc",
+        "https://threads.net/@a_b/post/C9",
+    ]
+
+
+def test_find_social_urls_none_for_plain_text():
+    assert find_social_urls("下次去吃阿宗麵線") == []
+
+
+def test_parse_og_meta_any_attr_order_and_entities():
+    page = ('<meta property="og:title" content="小島咖啡 (@island_cafe) &#x2022; Instagram">'
+            "<meta content='📍台中市西區 &amp; 好喝' property='og:description'>"
+            '<meta property="og:image" content="x.jpg">')
+    assert parse_og_meta(page) == {"title": "小島咖啡 (@island_cafe) • Instagram", "description": "📍台中市西區 & 好喝"}
+
+
+def test_build_prompt_includes_preview_target_and_context():
+    ctx = [ContextMessage("小明", "週末要去台中"),
+           ContextMessage("小華", "https://www.instagram.com/p/X/ 這間", is_target=True),
+           ContextMessage("小明", "第二張那間看起來不錯")]
+    prompt = build_prompt({"https://www.instagram.com/p/X/": {}}, ctx)
+    assert "（抓不到貼文內容）" in prompt
+    assert "【貼連結的訊息】\n小華：" in prompt
+    assert "週末要去台中" in prompt and "第二張那間" in prompt
+    assert prompt.index("週末要去台中") < prompt.index("第二張那間")  # 由舊到新

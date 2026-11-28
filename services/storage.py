@@ -89,13 +89,22 @@ class SheetsStorage:
         return place_id in await self._load_ids()
 
     async def all(self) -> list[Place]:
-        records = await asyncio.to_thread(self._ws.get_all_records)
-        out = []
-        for r in records:
-            try:
-                out.append(Place(**{c: r.get(c, "") for c in COLUMNS}))
-            except TypeError:
-                continue
-        for p in out:
-            p.message_id = int(p.message_id or 0)
-        return out
+        # 用 get_all_values（全部是字串），不用 get_all_records：後者會把「819666」這種地址轉成數字
+        rows = await asyncio.to_thread(self._ws.get_all_values)
+        return rows_to_places(rows)
+
+
+def rows_to_places(rows: list[list[str]]) -> list[Place]:
+    """試算表原始資料（第一列為標題）→ Place。純函式，方便測試。"""
+    if not rows:
+        return []
+    header = rows[0]
+    out: list[Place] = []
+    for row in rows[1:]:
+        r = dict(zip(header, row))
+        if not r.get("place_id"):
+            continue  # 跳過空列或手動加的雜項
+        data = {c: str(r.get(c, "")) for c in COLUMNS}
+        msg = data.pop("message_id")
+        out.append(Place(**data, message_id=int(msg) if msg.isdigit() else 0))
+    return out

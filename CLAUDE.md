@@ -7,11 +7,13 @@
 1. 監聽「想去的地點」頻道的新訊息；`!scan` 指令可補抓歷史訊息（`channel.history()`）。
 2. 依訊息類型抽出地點：
    - **Google Maps 連結**（`maps.app.goo.gl`、`google.com/maps`）：展開短網址 → 呼叫 Google Places API 取得正式名稱、地址、`place_id`。**這條路不使用 AI。**
-   - **純文字 / IG、Threads 連結**：先用 LLM 抽出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。
+   - **IG / Threads 貼文連結**：抓貼文的 og 摘要，連同貼連結那則訊息與前後對話（前後各 5 則、30 分鐘內）交給 LLM，判斷貼文介紹的是哪個地點，輸出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。即時訊息會先等 60 秒，讓成員補充說明。
+   - **沒有連結的純文字**：不處理，不送 LLM。
    - **原則：AI 只負責理解文字，名稱和地址一律以 Places API 回傳的資料為準，不採用 AI 產生的地址。**
    - 查不到或有多個候選結果時，在 Discord 回覆讓使用者確認，不要自己猜。
 3. 寫入儲存（暫定 Google Sheets），以 `place_id` 去重。
 4. 寫入成功就在原訊息加 ✅；偵測到 Maps 連結加 📍。
+5. 機器人**不在「想去的地點」頻道發言**：確認選項、查不到的提醒、所有指令與結果都在機器人頻道（`BOT_CHANNEL_ID`），回覆時附上原訊息連結。
 
 ## 檔案架構
 
@@ -39,6 +41,7 @@ deploy/places-bot.service   # systemd 設定
 ## 技術選擇
 
 - Python 3、discord.py、python-dotenv
+- LLM：Google Gemini（`google-genai`），只用來從文字抽店名＋城市
 - Developer Portal 需開啟 **Message Content Intent**
 - 機器人權限只給：檢視頻道、傳送訊息、新增反應、讀取訊息歷史（不給管理員）
 - 安裝方式：只用「公會安裝」，Scopes 為 `bot` + `applications.commands`
@@ -63,6 +66,7 @@ deploy/places-bot.service   # systemd 設定
 ```
 DISCORD_TOKEN=
 CHANNEL_ID=
+BOT_CHANNEL_ID=
 GOOGLE_MAPS_API_KEY=
 LLM_API_KEY=
 SHEET_ID=

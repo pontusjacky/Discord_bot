@@ -14,6 +14,14 @@ class Query(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """斜線指令只能在機器人頻道使用；在別處用會收到只有自己看得到的提示。"""
+        bot_channel = self.bot.config.bot_channel_id
+        if interaction.channel_id == bot_channel:
+            return True
+        await interaction.response.send_message(f"請到 <#{bot_channel}> 使用指令。", ephemeral=True)
+        return False
+
     @app_commands.command(name="list", description="列出記錄的地點，可依地區篩選")
     @app_commands.rename(area="地區")
     @app_commands.describe(area="例如：台北、大安區、台中（留空列出全部）")

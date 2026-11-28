@@ -2,6 +2,13 @@
 
 自動從「想去的地點」頻道抓出地點的名稱與地址，記錄到 Google Sheets，之後可以用 `/list`、`/random` 查詢。
 
+用到兩個頻道：
+
+| 頻道 | 用途 | 機器人在這裡做什麼 |
+|---|---|---|
+| 想去的地點（`CHANNEL_ID`） | 大家貼地點 | 只加 📍 / ✅ 反應，**不發言** |
+| 機器人頻道（`BOT_CHANNEL_ID`，例如 `#地點機器人`） | 下指令、看回覆 | 確認選項、查不到的提醒、`!scan` / `/list` / `/random` 結果 |
+
 > 架構與開發規則請看 [CLAUDE.md](CLAUDE.md)。
 
 ---
@@ -10,10 +17,11 @@
 
 | 功能 | 需要的設定 | 狀態 |
 |---|---|---|
-| 機器人上線、偵測 Maps 連結並加 📍 | `DISCORD_TOKEN`、`CHANNEL_ID` | ✅ 可以測試 |
+| 機器人上線、偵測 Maps 連結並加 📍 | `DISCORD_TOKEN`、`CHANNEL_ID`、`BOT_CHANNEL_ID` | ✅ 可以測試 |
 | Maps 連結 → 查正式名稱與地址 → 加 ✅ | `GOOGLE_MAPS_API_KEY` | ⏸ 尚未設定 |
-| 純文字 / IG、Threads → 抽出店名 | `LLM_API_KEY`（加上 Maps Key） | ⏸ 尚未設定 |
-| 永久儲存到 Google Sheets | `SHEET_ID`、`service_account.json` | ⏸ 尚未設定，暫存在記憶體，重啟就會消失 |
+| IG / Threads 貼文連結 → 判斷是哪個地點 | `LLM_API_KEY`（加上 Maps Key） | ✅ Gemini 已測試 |
+| 沒有連結的純文字 | — | 不處理（刻意的） |
+| 永久儲存到 Google Sheets | `SHEET_ID`、`Key/service_account.json` | ✅ 已測試通過（沒設定時會暫存在記憶體，重啟就消失） |
 
 沒填的設定會讓對應功能自動停用，不影響啟動。之後補上設定，重啟後功能就會啟用。
 
@@ -38,9 +46,15 @@
 > ⚠️ General Information 頁面的 **Public Key**（64 碼英數字）不是 Token。
 > Token 長得像 `MTIz….GAbCdE.xxxx…`，中間有兩個 `.`。
 
-### 2. 取得頻道 ID
+### 2. 建立機器人頻道、取得頻道 ID
 
-Discord 設定 → 進階 → 開啟**開發者模式**，然後對「想去的地點」頻道按右鍵 → **複製頻道 ID**。
+1. 在伺服器新增一個文字頻道給機器人用，例如 `#地點機器人`。
+2. Discord 設定 → 進階 → 開啟**開發者模式**。
+3. 對「想去的地點」頻道按右鍵 → **複製頻道 ID** → 這是 `CHANNEL_ID`。
+4. 對機器人頻道按右鍵 → **複製頻道 ID** → 這是 `BOT_CHANNEL_ID`。
+
+機器人在「想去的地點」頻道需要：檢視頻道、讀取訊息歷史、新增反應。
+在機器人頻道需要：檢視頻道、傳送訊息。
 
 ### 3. 安裝程式
 
@@ -61,11 +75,12 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-先填這兩個就好：
+先填這三個就好：
 
 ```
 DISCORD_TOKEN=你的機器人 Token
-CHANNEL_ID=頻道 ID
+CHANNEL_ID=想去的地點頻道 ID
+BOT_CHANNEL_ID=機器人頻道 ID
 ```
 
 > `.env` 已在 `.gitignore` 中，**絕不 commit**，也不要把 Token 貼到聊天室。
@@ -81,10 +96,8 @@ CHANNEL_ID=頻道 ID
 
 ### 6. 測試
 
-在設定的頻道裡：
-
-- 貼一個 Google Maps 連結 → 訊息應該出現 📍
-- 輸入 `!status` → 機器人回覆運作狀態與各功能是否啟用
+- 在**想去的地點**頻道貼一個 Google Maps 連結 → 訊息應該出現 📍
+- 在**機器人頻道**輸入 `!status` → 機器人回覆運作狀態與各功能是否啟用
 
 斜線指令（`/list`、`/random`）第一次同步可能要等幾分鐘才會出現。管理員可以輸入 `!sync` 強制同步。
 
@@ -92,18 +105,24 @@ CHANNEL_ID=頻道 ID
 
 ## 指令一覽
 
+除了「直接貼訊息」以外，所有指令都要在**機器人頻道**使用。在其他頻道輸入會被忽略（斜線指令會收到只有自己看得到的提示）。
+
 | 指令 | 誰能用 | 說明 |
 |---|---|---|
-| 直接貼訊息 | 所有人 | 自動偵測並記錄地點 |
-| `!scan [數量]` | 所有人 | 補抓頻道歷史訊息（預設 200，上限 1000），已打 ✅ 的會跳過 |
+| 在想去的地點頻道貼訊息 | 所有人 | 自動偵測並記錄地點 |
+| `!scan [數量]` | 所有人 | 補抓「想去的地點」頻道的歷史訊息（預設 200，上限 1000），已打 ✅ 的會跳過 |
 | `/list [地區]` | 所有人 | 列出已記錄的地點，可依地區篩選 |
 | `/random [地區]` | 所有人 | 隨機抽一個地點 |
 | `!status` | 管理員 | 運作狀態、已記錄筆數、各功能是否啟用 |
 | `!reload <cog>` | 管理員 | 重新載入模組，例如 `!reload places` |
 | `!sync` | 管理員 | 重新同步斜線指令 |
 
+**IG / Threads 連結怎麼判斷地點**：機器人收到連結後會**等 60 秒**，讓你有時間補一句「這間在台中」「我想去第二張那間」。
+接著 Gemini 會綜合三種資訊判斷：貼文摘要（帳號、內文），貼連結時寫的文字，以及前後各 5 則、30 分鐘內的對話。
+私人帳號抓不到貼文內容，這時只能靠你們的文字；如果還是看不出來，機器人會請你補店名。
+
 **反應符號**：📍 = 偵測到 Maps 連結，✅ = 已寫入。
-查到多個候選結果時，機器人會跳出按鈕讓你選；查不到時會請你補上城市或直接貼 Maps 連結。
+查到多個候選結果時，機器人會在機器人頻道附上原訊息連結並跳出按鈕讓你選；查不到時也會在那裡提醒你補上城市或直接貼 Maps 連結。
 
 ---
 
@@ -115,16 +134,17 @@ CHANNEL_ID=頻道 ID
 2. 「API 和服務 → 憑證」→ 建立 API 金鑰。
 3. **限制金鑰**：API 限制只選 Places API (New)；正式環境要再限制來源 IP。
 
-### Claude API Key → `LLM_API_KEY`
+### Gemini API Key → `LLM_API_KEY`
 
-到 <https://console.anthropic.com> → API Keys 建立金鑰（開頭是 `sk-ant-`）。
-預設模型是 `claude-opus-5-5`。如果想省錢，可以在 `.env` 加一行 `LLM_MODEL=claude-haiku-5-5`。
+到 <https://aistudio.google.com/apikey> → **Create API key**（開頭通常是 `AIza`）。
+預設模型是 `gemini-3.1-flash-lite`。Google 停用舊模型時，在 `.env` 加 `LLM_MODEL=新名稱` 即可，不用改程式。
+Gemini 有免費額度，這個機器人的用量通常不會超過。
 
 ### Google Sheets → `SHEET_ID`
 
 1. 建立一份新的 Google 試算表。網址 `docs.google.com/spreadsheets/d/<這一段>/edit` 中間那段就是 `SHEET_ID`。
 2. GCP → IAM → 服務帳號 → 建立 → 金鑰 → 新增 **JSON** 金鑰。
-3. 把下載的檔案改名為 `service_account.json`，放到專案根目錄（已在 `.gitignore`）。
+3. 把下載的檔案改名為 `service_account.json`，放到專案的 `Key/` 資料夾（`Key/service_account.json`，已在 `.gitignore`）。
 4. 試算表按「共用」，把服務帳號的 email（`xxx@xxx.iam.gserviceaccount.com`）加為**編輯者**。只共用這一份試算表。
 
 標題列會自動建立，不用手動填。
@@ -170,7 +190,8 @@ VM 設定：區域選 us-west1 / us-central1 / us-east1，標準永久磁碟 ≤
 
 | 狀況 | 原因 / 解法 |
 |---|---|
-| `缺少環境變數 DISCORD_TOKEN` | `.env` 沒建立或沒填 |
+| `缺少環境變數 …` | `.env` 沒建立或沒填（`DISCORD_TOKEN`、`CHANNEL_ID`、`BOT_CHANNEL_ID` 必填） |
+| 指令沒反應 | 要在機器人頻道下指令 |
 | `LoginFailure: Improper token` | Token 錯誤，常見是填成 Public Key，請到 Bot 頁面 Reset Token |
 | `PrivilegedIntentsRequired` | Developer Portal 沒開 Message Content Intent |
 | 貼了連結沒反應 | `CHANNEL_ID` 填錯、機器人沒有該頻道的權限，或同一個 Token 有另一份程式在跑 |

@@ -25,3 +25,15 @@ def test_filter_by_area_handles_tai_variants():
 
 def test_pick_random_empty():
     assert pick_random([], "台北") is None
+
+
+def test_rows_to_places_keeps_numeric_text_as_str():
+    from services.storage import COLUMNS, rows_to_places
+    rows = [COLUMNS,
+            ["Jewel", "819666", "pid1", "u", "a", "1519189110844035172", "t"],
+            ["", "", "", "", "", "", ""]]
+    places = rows_to_places(rows)
+    assert len(places) == 1
+    assert places[0].address == "819666"
+    assert places[0].message_id == 1519189110844035172  # 19 位數不失真
+    assert filter_by_area(places, "台北") == []  # 不再 AttributeError

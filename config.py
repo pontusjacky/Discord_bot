@@ -3,10 +3,19 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+ROOT = Path(__file__).resolve().parent
+# override=True：以 .env 為準，避免終端機殘留的舊環境變數蓋掉設定
+load_dotenv(ROOT / ".env", override=True)
+
+
+def _project_path(value: str) -> str:
+    """相對路徑一律以專案根目錄為基準，不受執行時所在資料夾影響。"""
+    p = Path(value)
+    return str(p if p.is_absolute() else ROOT / p)
 
 
 def _require(name: str) -> str:
@@ -24,6 +33,7 @@ def _optional(name: str) -> str | None:
 class Config:
     discord_token: str
     channel_id: int
+    bot_channel_id: int  # 機器人回覆與指令用的頻道
     google_maps_api_key: str | None  # 選填：沒填就停用 Places 查詢
     llm_api_key: str | None          # 選填：沒填就停用文字抽取
     sheet_id: str | None             # 選填：沒填就改存記憶體（重啟會消失）
@@ -32,17 +42,18 @@ class Config:
     places_language: str
 
     def __repr__(self) -> str:  # 避免不小心把 Token / Key 印到 log
-        return f"Config(channel_id={self.channel_id}, sheet_id=***, llm_model={self.llm_model})"
+        return f"Config(channel_id={self.channel_id}, bot_channel_id={self.bot_channel_id}, sheet_id=***, llm_model={self.llm_model})"
 
 
 def load_config() -> Config:
     return Config(
         discord_token=_require("DISCORD_TOKEN"),
         channel_id=int(_require("CHANNEL_ID")),
+        bot_channel_id=int(_require("BOT_CHANNEL_ID")),
         google_maps_api_key=_optional("GOOGLE_MAPS_API_KEY"),
         llm_api_key=_optional("LLM_API_KEY"),
         sheet_id=_optional("SHEET_ID"),
-        service_account_file=os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json"),
-        llm_model=os.getenv("LLM_MODEL", "claude-opus-5-5"),
+        service_account_file=_project_path(os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "Key/service_account.json")),
+        llm_model=os.getenv("LLM_MODEL", "gemini-3.1-flash-lite"),
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
     )
