@@ -38,7 +38,10 @@ class Admin(commands.Cog):
         count = len(await self.bot.storage.all())
         await ctx.reply(
             f"運作中 {uptime // 3600}h{uptime % 3600 // 60}m｜延遲 {self.bot.latency * 1000:.0f} ms｜"
-            f"已載入：{', '.join(self.bot.extensions)}｜已記錄 {count} 筆",
+            f"已載入：{', '.join(self.bot.extensions)}｜已記錄 {count} 筆\n"
+            f"Places API：{'✅' if self.bot.maps else '❌ 未設定'}｜"
+            f"LLM：{'✅' if self.bot.llm else '❌ 未設定'}｜"
+            f"儲存：{'Google Sheets' if self.bot.config.sheet_id else '記憶體（暫存）'}",
             mention_author=False,
         )
 

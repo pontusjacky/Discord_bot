@@ -11,7 +11,7 @@ import cogs
 from config import Config, load_config
 from services.llm import LLMService
 from services.maps import MapsService
-from services.storage import SheetsStorage, Storage
+from services.storage import MemoryStorage, SheetsStorage, Storage
 
 log = logging.getLogger("places-bot")
 
@@ -22,9 +22,18 @@ class PlacesBot(commands.Bot):
         intents.message_content = True  # Developer Portal 也要開 Message Content Intent
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.config = config
-        self.maps = MapsService(config.google_maps_api_key, config.places_language)
-        self.llm = LLMService(config.llm_api_key, config.llm_model)
-        self.storage: Storage = SheetsStorage(config.service_account_file, config.sheet_id)
+        self.maps = MapsService(config.google_maps_api_key, config.places_language) if config.google_maps_api_key else None
+        self.llm = LLMService(config.llm_api_key, config.llm_model) if config.llm_api_key else None
+        if config.sheet_id:
+            self.storage: Storage = SheetsStorage(config.service_account_file, config.sheet_id)
+        else:
+            self.storage = MemoryStorage()
+        if not self.maps:
+            log.warning("未設定 GOOGLE_MAPS_API_KEY：只偵測連結（📍），不查詢、不寫入")
+        if not self.llm:
+            log.warning("未設定 LLM_API_KEY：不處理純文字 / IG、Threads 訊息")
+        if not config.sheet_id:
+            log.warning("未設定 SHEET_ID：資料只存在記憶體，重啟後會消失")
 
     async def setup_hook(self) -> None:
         for mod in pkgutil.iter_modules(cogs.__path__):
@@ -38,7 +47,8 @@ class PlacesBot(commands.Bot):
         log.info("登入為 %s（id=%s）", self.user, self.user.id if self.user else "?")
 
     async def close(self) -> None:
-        await self.maps.close()
+        if self.maps:
+            await self.maps.close()
         await super().close()
 
 

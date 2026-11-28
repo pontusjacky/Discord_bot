@@ -96,13 +96,15 @@ class Places(commands.Cog):
                 await message.add_reaction(MAPS_DETECTED)
             except discord.HTTPException:
                 pass
+        if not self.bot.maps:
+            return outcome  # 未設定 Places API：只做偵測
         for url in urls:
             candidates = await self.bot.maps.resolve_maps_url(url)
             await self._handle_candidates(url, candidates, message, outcome)
 
         # 2) 其餘文字 / IG、Threads 連結：LLM 抽店名＋城市 → Places Text Search
         rest = MAPS_URL_RE.sub("", text).strip()
-        if len(rest) >= 2:
+        if self.bot.llm and len(rest) >= 2:
             for q in await self.bot.llm.extract_places(rest):
                 candidates = await self.bot.maps.text_search(q.as_text())
                 await self._handle_candidates(q.as_text(), candidates, message, outcome)

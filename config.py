@@ -16,13 +16,17 @@ def _require(name: str) -> str:
     return value
 
 
+def _optional(name: str) -> str | None:
+    return os.getenv(name, "").strip() or None
+
+
 @dataclass(frozen=True)
 class Config:
     discord_token: str
     channel_id: int
-    google_maps_api_key: str
-    llm_api_key: str
-    sheet_id: str
+    google_maps_api_key: str | None  # 選填：沒填就停用 Places 查詢
+    llm_api_key: str | None          # 選填：沒填就停用文字抽取
+    sheet_id: str | None             # 選填：沒填就改存記憶體（重啟會消失）
     service_account_file: str
     llm_model: str
     places_language: str
@@ -35,9 +39,9 @@ def load_config() -> Config:
     return Config(
         discord_token=_require("DISCORD_TOKEN"),
         channel_id=int(_require("CHANNEL_ID")),
-        google_maps_api_key=_require("GOOGLE_MAPS_API_KEY"),
-        llm_api_key=_require("LLM_API_KEY"),
-        sheet_id=_require("SHEET_ID"),
+        google_maps_api_key=_optional("GOOGLE_MAPS_API_KEY"),
+        llm_api_key=_optional("LLM_API_KEY"),
+        sheet_id=_optional("SHEET_ID"),
         service_account_file=os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "service_account.json"),
         llm_model=os.getenv("LLM_MODEL", "claude-opus-5-5"),
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
