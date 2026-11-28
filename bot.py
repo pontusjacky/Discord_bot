@@ -1,0 +1,53 @@
+"""進入點：讀設定、建立 services、自動載入 cogs/ 下所有模組、啟動。不要在這裡放商業邏輯。"""
+from __future__ import annotations
+
+import logging
+import pkgutil
+
+import discord
+from discord.ext import commands
+
+import cogs
+from config import Config, load_config
+from services.llm import LLMService
+from services.maps import MapsService
+from services.storage import SheetsStorage, Storage
+
+log = logging.getLogger("places-bot")
+
+
+class PlacesBot(commands.Bot):
+    def __init__(self, config: Config):
+        intents = discord.Intents.default()
+        intents.message_content = True  # Developer Portal 也要開 Message Content Intent
+        super().__init__(command_prefix="!", intents=intents, help_command=None)
+        self.config = config
+        self.maps = MapsService(config.google_maps_api_key, config.places_language)
+        self.llm = LLMService(config.llm_api_key, config.llm_model)
+        self.storage: Storage = SheetsStorage(config.service_account_file, config.sheet_id)
+
+    async def setup_hook(self) -> None:
+        for mod in pkgutil.iter_modules(cogs.__path__):
+            if not mod.name.startswith("_"):
+                await self.load_extension(f"cogs.{mod.name}")
+                log.info("已載入 cogs.%s", mod.name)
+        synced = await self.tree.sync()
+        log.info("已同步 %d 個斜線指令", len(synced))
+
+    async def on_ready(self) -> None:
+        log.info("登入為 %s（id=%s）", self.user, self.user.id if self.user else "?")
+
+    async def close(self) -> None:
+        await self.maps.close()
+        await super().close()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    config = load_config()
+    bot = PlacesBot(config)
+    bot.run(config.discord_token, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

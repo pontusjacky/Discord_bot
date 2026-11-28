@@ -1,0 +1,23 @@
+# 安裝：sudo cp deploy/places-bot.service /etc/systemd/system/
+#       sudo systemctl daemon-reload && sudo systemctl enable --now places-bot
+# 更新：git pull && sudo systemctl restart places-bot
+# Log ：journalctl -u places-bot -f
+[Unit]
+Description=Discord places bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 以非 root 使用者執行；路徑依實際安裝位置調整
+User=placesbot
+WorkingDirectory=/home/placesbot/Discord_bot
+ExecStart=/home/placesbot/Discord_bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

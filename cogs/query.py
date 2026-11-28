@@ -1,0 +1,48 @@
+"""查詢指令：/list <地區>、/random。"""
+from __future__ import annotations
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from services.storage import filter_by_area, pick_random
+
+MAX_LINES = 25
+
+
+class Query(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+
+    @app_commands.command(name="list", description="列出記錄的地點，可依地區篩選")
+    @app_commands.rename(area="地區")
+    @app_commands.describe(area="例如：台北、大安區、台中（留空列出全部）")
+    async def list_places(self, interaction: discord.Interaction, area: str | None = None) -> None:
+        await interaction.response.defer()
+        places = await self.bot.storage.all()
+        if area:
+            places = filter_by_area(places, area)
+        if not places:
+            await interaction.followup.send("沒有符合的地點。")
+            return
+        lines = [f"• [{p.name}]({p.url}) — {p.address}" for p in places[:MAX_LINES]]
+        title = f"{area or '全部'}：共 {len(places)} 筆"
+        if len(places) > MAX_LINES:
+            title += f"（顯示前 {MAX_LINES} 筆）"
+        embed = discord.Embed(title=title, description="\n".join(lines)[:4000], color=discord.Color.green())
+        await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="random", description="隨機抽一個想去的地點")
+    @app_commands.rename(area="地區")
+    @app_commands.describe(area="限定地區（選填）")
+    async def random_place(self, interaction: discord.Interaction, area: str | None = None) -> None:
+        await interaction.response.defer()
+        p = pick_random(await self.bot.storage.all(), area)
+        if not p:
+            await interaction.followup.send("沒有符合的地點。")
+            return
+        await interaction.followup.send(f"🎲 就去這裡吧：**[{p.name}]({p.url})**\n{p.address}（{p.author} 推薦）")
+
+
+async def setup(bot) -> None:
+    await bot.add_cog(Query(bot))

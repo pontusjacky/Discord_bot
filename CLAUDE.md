@@ -1,0 +1,69 @@
+# Discord 地點機器人
+
+朋友群組的 Discord 有一個「想去的地點」頻道。這隻機器人負責從頻道訊息中抓出地點的**名稱與地址**，並記錄下來，方便日後查詢。專案由多人共同開發。
+
+## 核心流程
+
+1. 監聽「想去的地點」頻道的新訊息；`!scan` 指令可補抓歷史訊息（`channel.history()`）。
+2. 依訊息類型抽出地點：
+   - **Google Maps 連結**（`maps.app.goo.gl`、`google.com/maps`）：展開短網址 → 呼叫 Google Places API 取得正式名稱、地址、`place_id`。**這條路不使用 AI。**
+   - **純文字 / IG、Threads 連結**：先用 LLM 抽出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。
+   - **原則：AI 只負責理解文字，名稱和地址一律以 Places API 回傳的資料為準，不採用 AI 產生的地址。**
+   - 查不到或有多個候選結果時，在 Discord 回覆讓使用者確認，不要自己猜。
+3. 寫入儲存（暫定 Google Sheets），以 `place_id` 去重。
+4. 寫入成功就在原訊息加 ✅；偵測到 Maps 連結加 📍。
+
+## 檔案架構
+
+```
+bot.py              # 進入點：讀設定、自動載入 cogs/ 下所有模組、啟動
+config.py           # 集中讀取 .env
+models.py           # 資料結構，例如 Place(name, address, place_id, url, author, message_id)
+cogs/               # 只負責 Discord 互動：收訊息 → 呼叫 service → 回覆
+  places.py         #   監聽頻道、偵測連結、!scan
+  query.py          #   /list <地區>、/random 等查詢指令
+  admin.py          #   重新載入 cog、狀態檢查（限管理員）
+services/           # 外部服務邏輯，不 import discord，要能單獨測試
+  maps.py           #   展開短網址、Places API
+  llm.py            #   從文字抽店名＋城市
+  storage.py        #   寫入／查詢／去重
+tests/              # 測 services
+deploy/places-bot.service   # systemd 設定
+```
+
+規則：
+- 商業邏輯放 `services/`，`cogs/` 保持精簡。
+- 新增功能時，在 `cogs/` 新增一個檔案，不要在 `bot.py` 塞邏輯。
+- 一個 Token 同一時間只能跑一份程式，否則會重複處理訊息。開發時各自用**自己的測試機器人＋測試伺服器**。
+
+## 技術選擇
+
+- Python 3、discord.py、python-dotenv
+- Developer Portal 需開啟 **Message Content Intent**
+- 機器人權限只給：檢視頻道、傳送訊息、新增反應、讀取訊息歷史（不給管理員）
+- 安裝方式：只用「公會安裝」，Scopes 為 `bot` + `applications.commands`
+- Places API（New）：呼叫時一定要設 **field mask**，只拿 `displayName`、`formattedAddress`、`id` 等必要欄位，避免落入較貴的計價等級
+
+## 安全規則（重要）
+
+- Token、API Key 只放 `.env`，`.env` 必須在 `.gitignore` 中，**絕不 commit**。
+- 不要把 Token 或 Key 印到 log。
+- Places API Key 在 GCP 限制為只能呼叫 Places API，並限制來源 IP。
+- Google Sheets 服務帳號只共享那一份試算表。
+- 開發用與正式用機器人分開，各自一組 Token。
+
+## 部署（預計）
+
+- GCP Compute Engine **e2-micro**（免費額度）：區域 us-west1 / us-central1 / us-east1，標準永久磁碟 ≤30GB，不開 HTTP/HTTPS 防火牆。
+- 用 systemd 常駐（`Restart=always`），以非 root 使用者執行，`.env` 權限設為 600。
+- 更新：`git pull` → `sudo systemctl restart places-bot`；log：`journalctl -u places-bot -f`。
+
+## 環境變數（.env）
+
+```
+DISCORD_TOKEN=
+CHANNEL_ID=
+GOOGLE_MAPS_API_KEY=
+LLM_API_KEY=
+SHEET_ID=
+```
