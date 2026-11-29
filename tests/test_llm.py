@@ -62,3 +62,17 @@ def test_is_daily_quota():
              "description: Generate content requests per day limit exceeded on Free Tier. Please retry in 14h9m30s.")
     assert is_daily_quota(daily)
     assert not is_daily_quota("Resource exhausted. Please retry in 21.5s.")
+
+
+def test_clip_reply_limits_length():
+    from services.llm import CHAT_MAX_CHARS, clip_reply
+    assert clip_reply("  你好  ") == "你好"
+    long = clip_reply("哈" * 500)
+    assert len(long) == CHAT_MAX_CHARS and long.endswith("…")
+
+
+def test_strip_mentions():
+    from cogs.chat import strip_mentions
+    assert strip_mentions("<@123> 你好", 123) == "你好"
+    assert strip_mentions("<@!123>你好<@123>", 123) == "你好"
+    assert strip_mentions("<@999> 你好", 123) == "<@999> 你好"

@@ -63,3 +63,13 @@ def test_keywords_join_and_search():
     assert filter_by_area([p], "沾麵") == [p]
     assert filter_by_area([p], "板橋") == [p]
     assert filter_by_area([p], "咖啡") == []
+
+
+def test_filter_multiple_terms_all_must_match():
+    a = make("a", name="一蘭拉麵", address="日本大阪府大阪市")
+    b = make("b", name="一蘭拉麵", address="日本東京都")
+    c = make("c", name="章魚燒", address="日本大阪府大阪市")
+    places = [a, b, c]
+    assert filter_by_area(places, "大阪 拉麵") == [a]
+    assert filter_by_area(places, "大阪　拉麵") == [a]  # 全形空白
+    assert filter_by_area(places, "  ") == places

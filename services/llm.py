@@ -1,6 +1,7 @@
 """IG / Threads 連結 → 判斷貼文介紹的是哪個地點（店名＋城市）。不 import discord。
 
-只處理含 IG / Threads 連結的訊息；沒有這類連結的純文字不送 LLM。
+地點判斷只處理含 IG / Threads 連結的訊息；沒有這類連結的純文字不送 LLM。
+例外：chat() 只在成員標記機器人聊天時使用，回一句話（有字數上限）。
 LLM 綜合三種資訊判斷：貼文摘要（帳號、內文）、貼連結那則訊息的文字、頻道裡前後的對話。
 原則：LLM 只產出查詢線索；名稱與地址一律以 Places API 為準。
 """
@@ -28,6 +29,18 @@ REQUEST_TIMEOUT_MS = 30_000  # 單次 Gemini 請求逾時
 
 class QuotaExceeded(Exception):
     """Gemini 每日額度用完：重試沒用，要等隔天或換模型 / 升級方案。"""
+
+CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
+CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
+CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的地點機器人，平常負責記錄大家想去的店家和景點。
+現在有成員標記你聊天，請：
+- 你可以聊任何話題、回答一般知識問題（數學、科學、生活、閒聊等），用簡單易懂的方式說明，直接回答重點。
+- 用繁體中文、口語、友善、簡短地回答，最多 {CHAT_MAX_CHARS} 個字。
+- 不用 Markdown 標題、表格或長列表；不要 @ 任何人。
+- 只有店家的地址、營業時間、價格這類資訊不要編造；不確定就說不確定。
+- 你無法在聊天中查詢或修改記錄。只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
+"""
+
 
 SOCIAL_URL_RE = re.compile(
     r"https?://(?:www\.)?(?:"
@@ -187,6 +200,12 @@ def parse_llm_output(text: str) -> list[PlaceQuery]:
     return out
 
 
+def clip_reply(text: str, limit: int = CHAT_MAX_CHARS) -> str:
+    """去頭尾空白，超過 limit 個字就截斷並加「…」。"""
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 class LLMService:
     """使用 Google Gemini。"""
 
@@ -224,6 +243,23 @@ class LLMService:
             content += "\n\n【其他線索】\n" + "\n".join(f"- {h}" for h in hints)
         return (await self._ask(content, SUGGEST_PROMPT, SUGGEST_SCHEMA))[:MAX_SUGGESTIONS]
 
+    async def chat(self, text: str, author: str = "") -> str | None:
+        """聊天：回一句話（最多 CHAT_MAX_CHARS 字）。失敗回 None；每日額度用完丟 QuotaExceeded。"""
+        config = types.GenerateContentConfig(
+            system_instruction=CHAT_PROMPT,
+            temperature=0.8,
+            max_output_tokens=400,
+        )
+        content = f"{author}：{text[:CHAT_INPUT_MAX]}" if author else text[:CHAT_INPUT_MAX]
+        response = await self._generate(content, config)
+        if response is None:
+            return None
+        try:
+            reply = clip_reply(response.text or "")
+        except (AttributeError, ValueError):
+            return None
+        return reply or None
+
     async def _ask(self, content: str, system: str = SYSTEM_PROMPT,
                    schema: dict = OUTPUT_SCHEMA) -> list[PlaceQuery]:
         config = types.GenerateContentConfig(
@@ -232,17 +268,26 @@ class LLMService:
             response_json_schema=schema,
             temperature=0,
         )
-        response = None
+        response = await self._generate(content, config)
+        if response is None:
+            return []
+        try:
+            return parse_llm_output(response.text or "")
+        except (json.JSONDecodeError, AttributeError):
+            log.warning("Gemini 回傳格式錯誤")
+            return []
+
+    async def _generate(self, content: str, config: types.GenerateContentConfig):
+        """呼叫 Gemini，處理重試。失敗回 None；每日額度用完丟 QuotaExceeded。"""
         for attempt in range(1, RETRIES + 2):
             try:
-                response = await self._client.aio.models.generate_content(
+                return await self._client.aio.models.generate_content(
                     model=self._model, contents=content, config=config
                 )
-                break
             except errors.ServerError as e:  # 5xx（常見 503 忙碌）：等一下再試
                 if attempt > RETRIES:
                     log.warning("Gemini 伺服器錯誤 code=%s，重試 %d 次仍失敗", e.code, RETRIES)
-                    return []
+                    return None
                 await asyncio.sleep(2 * attempt)
             except errors.ClientError as e:
                 if e.code == 429 and is_daily_quota(str(e.message)):
@@ -254,18 +299,13 @@ class LLMService:
                     continue
                 # 其他 4xx：Key 錯誤、模型名稱錯誤、額度用完 → 重試沒用
                 log.warning("Gemini 請求被拒 code=%s：%s", e.code, e.message)
-                return []
+                return None
             except errors.APIError as e:
                 log.warning("Gemini 呼叫失敗 code=%s", e.code)
-                return []
+                return None
             except (asyncio.TimeoutError, TimeoutError) as e:  # 逾時當成暫時性錯誤重試
                 if attempt > RETRIES:
                     log.warning("Gemini 逾時，重試 %d 次仍失敗", RETRIES)
-                    return []
+                    return None
                 log.info("Gemini 逾時（%s），重試", type(e).__name__)
-
-        try:
-            return parse_llm_output(response.text or "")
-        except (json.JSONDecodeError, AttributeError):
-            log.warning("Gemini 回傳格式錯誤")
-            return []
+        return None

@@ -24,13 +24,18 @@ class Storage(Protocol):
 
 
 def filter_by_area(places: list[Place], area: str) -> list[Place]:
-    """依地區或關鍵字篩選：比對地址、店名、關鍵字（台/臺 視為相同，不分大小寫）。"""
-    q = area.strip().replace("台", "臺").lower()
+    """依地區或關鍵字篩選：比對地址、店名、關鍵字（台/臺 視為相同，不分大小寫）。
+
+    用空白（含全形空白）分隔多個詞時，每個詞都要符合，例如「大阪 拉麵」。
+    """
+    terms = area.replace("台", "臺").lower().split()
+    if not terms:
+        return list(places)
 
     def hay(p: Place) -> str:
         return f"{p.address} {p.name} {p.keywords}".replace("台", "臺").lower()
 
-    return [p for p in places if q in hay(p)]
+    return [p for p in places if all(t in hay(p) for t in terms)]
 
 
 def pick_random(places: list[Place], area: str | None = None) -> Place | None:

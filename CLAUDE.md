@@ -9,6 +9,7 @@
    - **Google Maps 連結**（`maps.app.goo.gl`、`google.com/maps`）：展開短網址 → 呼叫 Google Places API 取得正式名稱、地址、`place_id`。**這條路不使用 AI。**
    - **IG / Threads 貼文連結**：抓貼文的 og 摘要，連同貼連結那則訊息與前後對話（前後各 5 則、30 分鐘內）交給 LLM，判斷貼文介紹的是哪個地點，輸出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。即時訊息會先等 60 秒，讓成員補充說明。
    - **沒有連結的純文字**：不處理，不送 LLM。
+   - **例外：聊天**：成員標記機器人時（`cogs/chat.py`），把那句話送 LLM 回一句話（字數上限 `CHAT_MAX_CHARS`、每人冷卻）。不會記錄地點。
    - **原則：AI 只負責理解文字，名稱和地址一律以 Places API 回傳的資料為準，不採用 AI 產生的地址。**
    - 查不到或有多個候選結果時，在 Discord 回覆讓使用者確認，不要自己猜。
 3. 寫入儲存（暫定 Google Sheets），以 `place_id` 去重。
