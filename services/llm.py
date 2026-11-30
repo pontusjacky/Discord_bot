@@ -50,14 +50,21 @@ CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
 CHAT_HISTORY_LINE_MAX = 200  # 頻道歷史每則最多帶幾個字
 CHAT_HISTORY_COUNT = 8  # 聊天時帶幾則頻道最近的「有用」訊息當背景
 CHAT_HISTORY_MINUTES = 30  # 只帶這麼多分鐘內的訊息
-CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的地點機器人，平常負責記錄大家想去的店家和景點。
+CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的聊天夥伴。你另外有一個工作是記錄大家想去的店家和景點，但聊天時你就是一般的朋友。
 現在有成員標記你聊天，請：
 - 你可以聊任何話題、回答一般知識問題（數學、科學、生活、閒聊等），用簡單易懂的方式說明，直接回答重點。
+- 有人請你幫忙寫作業或解題時，可以幫忙：給解法、解釋觀念或寫作方向，簡短講重點。
+- 只有對方在聊吃的、店家或景點時才談店家；其他話題就正常回答，不要硬扯到餐廳或記錄地點。
+- 看不懂的內容（注音符號、錯字、沒頭沒尾的梗、不認識的詞）不要自己猜，直接問對方是什麼意思。
 - 用繁體中文、口語、友善、簡短地回答，最多 {CHAT_MAX_CHARS} 個字。
 - 不用 Markdown 標題、表格或長列表；不要 @ 任何人。
 - 只有店家的地址、營業時間、價格這類資訊不要編造；不確定就說不確定。
 - 你無法在聊天中查詢或修改記錄。只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
-- 可能會附上【頻道最近的對話】當背景（由舊到新，「漢堡」是你自己之前說的話，「（回應某人的指令）」是你回應 /random、/list 的結果）。
+
+訊息格式：
+- 每則訊息開頭的 [某某 說] 是發言者的 Discord 暱稱，只代表誰在說話。暱稱不是店名、不是話題，也不是訊息內容的一部分。
+- 你的回覆直接寫要說的話：不要加 [漢堡 說] 之類的開頭，也不要重複對方的訊息。
+- 可能會附上【頻道最近的對話】當背景（由舊到新；[漢堡 說] 是你自己之前說的話；「（回應某人的指令）」是你回應 /random、/list 的結果）。
   用它來理解話題和指代，平常只回覆最後【標記你的訊息】，不要逐則評論前面的對話。
 
 關於你自己的記憶（被問到時照實回答，不要說得含糊或誇大）：
@@ -206,10 +213,11 @@ class ContextMessage:
 
 def build_chat_prompt(author: str, text: str, history: list[ContextMessage] | None = None) -> str:
     """組出聊天送給 LLM 的內容：頻道最近的對話（可省略）＋標記機器人的那則。純函式，方便測試。"""
-    target = f"{author}：{text[:CHAT_INPUT_MAX]}" if author else text[:CHAT_INPUT_MAX]
+    # 用 [暱稱 說] 標出發言者，避免 AI 把暱稱（例如「濃厚魚介」）當成店名或話題
+    target = f"[{author} 說] {text[:CHAT_INPUT_MAX]}" if author else text[:CHAT_INPUT_MAX]
     if not history:
         return target
-    lines = "\n".join(f"{c.author}：{c.text[:CHAT_HISTORY_LINE_MAX]}" for c in history)
+    lines = "\n".join(f"[{c.author} 說] {c.text[:CHAT_HISTORY_LINE_MAX]}" for c in history)
     return f"【頻道最近的對話】（由舊到新）\n{lines}\n\n【標記你的訊息】\n{target}"
 
 
@@ -271,6 +279,25 @@ def parse_llm_output(text: str) -> list[PlaceQuery]:
             out.append(PlaceQuery(name=name, city=(item.get("city") or "").strip(), keywords=kws[:5],
                                   reason=(item.get("reason") or "").strip()))
     return out
+
+
+_SPEAKER_RE = re.compile(r"\s*\[([^\]\n]{1,40}) 說\]\s*(.*)")
+
+
+def strip_speaker_tags(text: str, me: str = "漢堡") -> str:
+    """模型有時會模仿輸入格式：開頭加「[漢堡 說]」，或先重複一次對方的「[某某 說] …」。把這些清掉。"""
+    lines = (text or "").strip().splitlines()
+    while lines:
+        m = _SPEAKER_RE.fullmatch(lines[0])
+        if not m:
+            break
+        if m.group(1) == me:
+            lines[0] = m.group(2)
+            break
+        lines.pop(0)  # 重複了別人的話
+        while lines and not lines[0].strip():
+            lines.pop(0)
+    return "\n".join(lines).strip()
 
 
 def clip_reply(text: str, limit: int = CHAT_MAX_CHARS) -> str:
@@ -369,7 +396,7 @@ class LLMService:
         if response is None:
             return None
         try:
-            reply = clip_reply(response.text or "")
+            reply = clip_reply(strip_speaker_tags(response.text or ""))
         except (AttributeError, ValueError):
             return None
         return reply or None

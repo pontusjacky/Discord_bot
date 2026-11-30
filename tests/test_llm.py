@@ -81,9 +81,9 @@ def test_strip_mentions():
 
 def test_build_chat_prompt():
     from services.llm import ContextMessage, build_chat_prompt
-    assert build_chat_prompt("小明", "你好") == "小明：你好"
+    assert build_chat_prompt("小明", "你好") == "[小明 說] 你好"
     out = build_chat_prompt("小明", "我叫什麼？", [ContextMessage("小明", "我叫小明"), ContextMessage("漢堡", "嗨小明！")])
-    assert out.index("我叫小明") < out.index("嗨小明！") < out.index("【標記你的訊息】") < out.index("小明：我叫什麼？")
+    assert out.index("我叫小明") < out.index("嗨小明！") < out.index("【標記你的訊息】") < out.index("[小明 說] 我叫什麼？")
 
 
 class _Resp:
@@ -141,3 +141,11 @@ async def test_generate_falls_back_to_backup_model():
 
     svc._generate_one = quota_then_busy
     assert await svc._generate("hi", None) is None  # 不是全部額度用完：回 None（顯示「很忙」）
+
+
+def test_strip_speaker_tags():
+    from services.llm import strip_speaker_tags
+    assert strip_speaker_tags("[漢堡 說] 好喔，題目丟上來") == "好喔，題目丟上來"
+    assert strip_speaker_tags("[濃厚魚介 說] 那吃什麼好\n\n「ㄌㄨㄞˋ」是什麼意思？") == "「ㄌㄨㄞˋ」是什麼意思？"
+    assert strip_speaker_tags("x 等於 4") == "x 等於 4"
+    assert strip_speaker_tags("我覺得 [漢堡 說] 不在開頭就不動") == "我覺得 [漢堡 說] 不在開頭就不動"
