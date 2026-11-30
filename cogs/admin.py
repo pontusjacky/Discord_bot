@@ -47,7 +47,8 @@ class Admin(commands.Cog):
             f"Places API：{'✅' if self.bot.maps else '❌ 未設定'}｜"
             f"LLM：{'✅ ' + self.bot.config.llm_model if self.bot.llm else '❌ 未設定'}｜"
             f"聊天：{self.bot.llm.chat_model_in_use if self.bot.llm else '❌'}"
-            f"（人格：{'有' if self.bot.llm and self.bot.llm.has_persona else '預設'}）｜"
+            f"（人格：{'有' if self.bot.llm and self.bot.llm.has_persona else '預設'}"
+            f"{f'，素材 {len(self.bot.llm.persona_index)} 段' if self.bot.llm and self.bot.llm.persona_index else ''}）｜"
             f"備用：{', '.join(self.bot.llm.fallback_models) if self.bot.llm and self.bot.llm.fallback_models else '無'}｜"
             f"儲存：{'Google Sheets' if self.bot.config.sheet_id else '記憶體（暫存）'}",
             mention_author=False,

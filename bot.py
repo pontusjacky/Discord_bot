@@ -13,6 +13,7 @@ import cogs
 from config import AUTH_VM, Config, load_config
 from services.llm import LLMService
 from services.maps import MapsService
+from services.persona_rag import PersonaIndex
 from services.storage import MemoryStorage, SheetsStorage, Storage
 
 log = logging.getLogger("places-bot")
@@ -25,8 +26,9 @@ class PlacesBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.config = config
         self.maps = MapsService(config.google_maps_api_key, config.places_language) if config.google_maps_api_key else None
+        persona_index = PersonaIndex.load(Path(config.persona_index)) if config.persona_index else None
         self.llm = (LLMService(config.llm_api_key, config.llm_model, config.chat_model, config.llm_fallback_models,
-                               persona=config.persona) if config.llm_api_key else None)
+                               persona=config.persona, persona_index=persona_index) if config.llm_api_key else None)
         if config.sheet_id and config.google_auth == AUTH_VM:
             log.info("Google Sheets 認證：VM 綁定的服務帳號（GOOGLE_AUTH=vm）")
             self.storage: Storage = SheetsStorage(None, config.sheet_id)

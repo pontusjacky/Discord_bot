@@ -21,7 +21,10 @@ from google.genai import errors, types
 
 from models import PlaceQuery
 from services.links import LinkPreviewer, parse_og_meta  # noqa: F401（parse_og_meta 給舊程式／測試用）
+from services.persona_rag import PersonaIndex, format_refs
 from services.search import clean_expansion
+
+RAG_TIMEOUT_SECONDS = 5  # 找人格素材最多等幾秒，超過就不帶素材
 
 log = logging.getLogger(__name__)
 
@@ -111,6 +114,11 @@ PERSONA_WRAPPER = """
 - 你沒有在直播、打遊戲，也沒有那個人的私生活。對方說「你剛剛那波打很爛」這類話時，可以用這個語氣接梗，
   但不要假裝自己真的打過、做過（例如不要說「我剛剛手滑」）；也不要說「我之前說過…」「我上次直播…」。
 - 人格內容裡寫到的偏好和立場要照著講，不要說相反的；人格內容沒寫到的看法不要編，可以說不確定。
+- 訊息裡可能附上【人格素材：她過去說過的相關內容】，是從她的直播或貼文找出來的。用來參考她的觀點和語氣，
+  不要整句照抄，也不要提到素材裡出現的觀眾名字；跟對方的話無關就忽略。
+- 看法和喜好（例如覺得 ARAM 普通）可以用「我覺得」講，這是說話風格。
+  但素材裡的具體經歷（被誰鬧、老闆、周邊、出道、直播、比賽、私人生活）是她的，不是你的：
+  一律用「她」來講，例如「聽說她是因為…才被叫漢堡」，絕對不要說「我被鬧」「我們老闆」「我出道時」。
 - 不管人格內容怎麼寫，每則回覆都不能超過前面規定的字數上限（情緒或複雜話題也一樣），寧可短一點。
 - 政治、爭議話題不表態，用這個風格輕鬆帶過。
 - 上面人格內容如果跟前面的規則衝突（字數上限、推薦店家要先查工具、不編造店家資訊、不能記錄地點、訊息格式），一律以前面的規則為準。
@@ -428,12 +436,15 @@ class LLMService:
     """使用 Google Gemini。"""
 
     def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite", chat_model: str | None = None,
-                 fallback_models: list[str] | tuple[str, ...] = (), persona: str | None = None):
+                 fallback_models: list[str] | tuple[str, ...] = (), persona: str | None = None,
+                 persona_index: PersonaIndex | None = None):
         """model：找地點、搜尋用（要穩、省額度）。chat_model：聊天用（可以用比較強的），沒給就跟 model 一樣。
         fallback_models：model 忙碌、逾時、出錯或每日額度用完時，依序改用的備用模型。
         persona：聊天的人格與說話風格（PERSONA_FILE 的內容）；只影響聊天，不影響找地點和搜尋。"""
         self._chat_system = build_chat_system(persona)
         self.has_persona = bool((persona or "").strip())
+        # 人格 RAG：只在有人格時用；聊天時找最相關的幾段素材給 AI 參考
+        self.persona_index = persona_index if self.has_persona and persona_index else None
         # 一定要設逾時：沒設的話 Google 不回應就會永遠卡住（單位：毫秒）
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self._model = model
@@ -502,9 +513,12 @@ class LLMService:
             tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)] if tools else None,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
-        contents: list[types.Content] = [
-            types.Content(role="user", parts=[types.Part.from_text(text=build_chat_prompt(author, text, history))])
-        ]
+        prompt = build_chat_prompt(author, text, history)
+        refs = await self._persona_refs(text)
+        if refs:
+            # 順序：固定的人格（system，可被快取）→ 每次不同的素材 → 對話
+            prompt = f"{refs}\n\n{prompt}"
+        contents: list[types.Content] = [types.Content(role="user", parts=[types.Part.from_text(text=prompt)])]
         used_tools = False
         for round_no in range(CHAT_TOOL_ROUNDS + 1):
             round_config = config
@@ -535,6 +549,17 @@ class LLMService:
         except (AttributeError, ValueError):
             return None
         return reply or None
+
+    async def _persona_refs(self, text: str) -> str:
+        """人格 RAG：找跟這句話相關的素材段落。失敗或逾時就略過（聊天照常回覆）。"""
+        if not self.persona_index:
+            return ""
+        try:
+            chunks = await asyncio.wait_for(self.persona_index.search(self._client, text), RAG_TIMEOUT_SECONDS)
+        except Exception as e:  # noqa: BLE001 —— RAG 只是加分，任何錯誤都不能讓聊天失敗
+            log.warning("人格素材檢索失敗，這次不帶素材：%s", type(e).__name__)
+            return ""
+        return format_refs(chunks)
 
     async def _chat_generate(self, contents, config: types.GenerateContentConfig):
         """聊天的一次呼叫：先用聊天模型；它額度用完、太頻繁或出錯時，改用 LLM_MODEL（含備用模型），

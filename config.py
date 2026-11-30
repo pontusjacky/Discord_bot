@@ -58,6 +58,7 @@ class Config:
     llm_fallback_models: tuple[str, ...]  # llm_model 忙碌／額度用完時依序改用
     places_language: str
     persona: str | None = None       # 選填：聊天人格（PERSONA_FILE 的內容）
+    persona_index: str | None = None  # 人格 RAG 索引檔（有 PERSONA_FILE 且索引存在時才有）
 
     def __repr__(self) -> str:  # 避免不小心把 Token / Key 印到 log
         return f"Config(channel_id={self.channel_id}, bot_channel_id={self.bot_channel_id}, sheet_id=***, llm_model={self.llm_model})"
@@ -78,8 +79,17 @@ def load_config() -> Config:
         chat_model=os.getenv("CHAT_MODEL", "").strip() or llm_model,  # 沒設就跟 LLM_MODEL 一樣
         llm_fallback_models=tuple(m.strip() for m in os.getenv("LLM_FALLBACK_MODELS", "gemini-3.5-flash-lite").split(",") if m.strip()),
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
-        persona=_load_persona(),
+        persona=(persona := _load_persona()),
+        persona_index=str(persona_paths()[1]) if persona and persona_paths()[1].is_file() else None,
     )
+
+
+def persona_paths() -> tuple[Path, Path]:
+    """人格資料夾裡的 (素材資料夾, RAG 索引檔)。跟 PERSONA_FILE 放同一個資料夾，預設 persona/。
+    所以要換人格、加素材，都只要改 persona/ 底下。"""
+    raw = os.getenv("PERSONA_FILE", "").strip()
+    folder = Path(_project_path(raw)).parent if raw else ROOT / "persona"
+    return folder / "corpus", folder / "rag" / "index.json"
 
 
 def _load_persona() -> str | None:
