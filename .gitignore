@@ -21,3 +21,7 @@ venv/
 # Log
 *.log
 logs/
+
+# 聊天人格（含網紅素材整理出的風格，只放本機／VM，不 commit）
+persona/*
+!persona/persona.example.md

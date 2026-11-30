@@ -167,7 +167,7 @@ class _ToolResp:
 
 @pytest.mark.asyncio
 async def test_chat_runs_tools_then_answers():
-    from services.llm import CHAT_MAX_CHARS, LLMService
+    from services.llm import CHAT_MAX_CHARS, CHAT_RECOMMEND_MAX_CHARS, LLMService
     svc = LLMService("fake-key", "lite")
     seen = []
 
@@ -181,7 +181,7 @@ async def test_chat_runs_tools_then_answers():
             return ""
 
     replies = [_ToolResp([_Call("search_saved_places", {"query": "大阪 拉麵"})]),
-               _ToolResp(text="・一蘭：" + "好吃" * 100)]
+               _ToolResp(text="・一蘭：" + "好吃" * 300)]
 
     async def fake_generate(content, config, model=None, patient=True, quick=False):
         return replies.pop(0)
@@ -189,7 +189,7 @@ async def test_chat_runs_tools_then_answers():
     svc._generate = fake_generate
     reply = await svc.chat("推薦大阪拉麵", "小明", [], Tools())
     assert seen == [("saved", "大阪 拉麵")]
-    assert reply.startswith("・一蘭") and CHAT_MAX_CHARS < len(reply) <= 300  # 有查資料：放寬字數
+    assert reply.startswith("・一蘭") and CHAT_MAX_CHARS < len(reply) <= CHAT_RECOMMEND_MAX_CHARS  # 有查資料：放寬字數
 
 
 @pytest.mark.asyncio
@@ -214,3 +214,24 @@ def test_wants_recommendation():
         assert wants_recommendation(t), t
     for t in ["你好", "拉麵好吃嗎", "我喜歡熱騰騰的肉汁", "為什麼天空是藍的"]:
         assert not wants_recommendation(t), t
+
+
+def test_chat_system_without_persona_is_default():
+    from services.llm import CHAT_PROMPT, build_chat_system
+    assert build_chat_system(None) == CHAT_PROMPT
+    assert build_chat_system("   ") == CHAT_PROMPT
+
+
+def test_chat_system_appends_persona_after_rules():
+    from services.llm import CHAT_PROMPT, build_chat_system
+    s = build_chat_system("被稱讚時先否認")
+    assert s.startswith(CHAT_PROMPT)          # 功能規則在前、不被取代
+    assert "被稱讚時先否認" in s
+    assert "不是那個人本人" in s              # 自動加上「承認是 AI」
+    assert s.rstrip().endswith("客服句。")      # 優先順序規則放最後
+
+
+def test_chat_system_clips_long_persona():
+    from services.llm import PERSONA_MAX_CHARS, build_chat_system
+    s = build_chat_system("字" * (PERSONA_MAX_CHARS + 500))
+    assert s.count("字") <= PERSONA_MAX_CHARS + 50

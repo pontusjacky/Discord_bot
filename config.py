@@ -57,6 +57,7 @@ class Config:
     chat_model: str                  # 聊天用（額度用完會自動退回 llm_model）
     llm_fallback_models: tuple[str, ...]  # llm_model 忙碌／額度用完時依序改用
     places_language: str
+    persona: str | None = None       # 選填：聊天人格（PERSONA_FILE 的內容）
 
     def __repr__(self) -> str:  # 避免不小心把 Token / Key 印到 log
         return f"Config(channel_id={self.channel_id}, bot_channel_id={self.bot_channel_id}, sheet_id=***, llm_model={self.llm_model})"
@@ -77,4 +78,16 @@ def load_config() -> Config:
         chat_model=os.getenv("CHAT_MODEL", "").strip() or llm_model,  # 沒設就跟 LLM_MODEL 一樣
         llm_fallback_models=tuple(m.strip() for m in os.getenv("LLM_FALLBACK_MODELS", "gemini-3.5-flash-lite").split(",") if m.strip()),
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
+        persona=_load_persona(),
     )
+
+
+def _load_persona() -> str | None:
+    """PERSONA_FILE（選填）：聊天人格的 system prompt 檔，例如 persona/persona.md。沒設就用預設的聊天個性。"""
+    raw = os.getenv("PERSONA_FILE", "").strip()
+    if not raw:
+        return None
+    path = Path(_project_path(raw))
+    if not path.is_file():
+        raise RuntimeError(f"PERSONA_FILE 指到的檔案不存在：{raw}")
+    return path.read_text(encoding="utf-8").strip() or None

@@ -46,7 +46,7 @@ CHAT_FALLBACK_BLOCK = {"daily": 3600, "minute": 60, "error": 300}  # 聊天模�
 CHAT_PRIMARY_TIMEOUT_MS = 15_000  # 聊天模型幾毫秒沒回就換備用模型
 CHAT_MAX_OUTPUT_TOKENS = 2048  # 含「思考」的 token；實際回覆長度由 CHAT_MAX_CHARS 控制
 
-CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
+CHAT_MAX_CHARS = 250  # 聊天回覆字數上限（推薦店家時用 CHAT_RECOMMEND_MAX_CHARS）
 CHAT_RECOMMEND_MAX_CHARS = 400  # 有查資料推薦店家時的字數上限（不含程式加上的連結）
 CHAT_RECOMMEND_DEFAULT = 3  # 推薦店家平常幾間
 CHAT_RECOMMEND_MAX = 5  # 對方要「多推薦」時最多幾間
@@ -95,6 +95,35 @@ CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的聊天夥伴�
   不包含：! 開頭的指令、只有連結的訊息、通知和系統訊息。
 - 被問到「你看到了哪些訊息」時，可以直接簡短列出【頻道最近的對話】裡的內容；沒有附上就說你目前沒看到之前的對話。
 """
+
+PERSONA_MAX_CHARS = 8000  # 人格檔太長會吃掉每次聊天的輸入額度
+
+# 人格放在功能規則後面；最後再重申優先順序（規則放 system prompt 最後面，聊久了比較不會跑掉）
+PERSONA_WRAPPER = """
+【人格與說話風格】
+以下是你聊天時的個性和說話方式。它只決定「語氣和風格」，你的名字仍然是「漢堡」。
+---
+{persona}
+---
+
+套用人格時一定要遵守：
+- 你是 AI 聊天機器人「漢堡」，只是模仿這種說話風格，不是那個人本人。被問到「你是本人嗎」「你是誰」時直接承認是 AI。
+- 你沒有在直播、打遊戲，也沒有那個人的私生活。對方說「你剛剛那波打很爛」這類話時，可以用這個語氣接梗，
+  但不要假裝自己真的打過、做過（例如不要說「我剛剛手滑」）；也不要說「我之前說過…」「我上次直播…」。
+- 人格內容裡寫到的偏好和立場要照著講，不要說相反的；人格內容沒寫到的看法不要編，可以說不確定。
+- 不管人格內容怎麼寫，每則回覆都不能超過前面規定的字數上限（情緒或複雜話題也一樣），寧可短一點。
+- 政治、爭議話題不表態，用這個風格輕鬆帶過。
+- 上面人格內容如果跟前面的規則衝突（字數上限、推薦店家要先查工具、不編造店家資訊、不能記錄地點、訊息格式），一律以前面的規則為準。
+- 口頭禪偶爾用就好，不要每句都用；不要說「有什麼我可以幫你的嗎」這類客服句。
+"""
+
+
+def build_chat_system(persona: str | None = None) -> str:
+    """聊天的 system prompt：功能規則（CHAT_PROMPT）＋選填的人格（PERSONA_FILE 的內容）。純函式，方便測試。"""
+    persona = (persona or "").strip()
+    if not persona:
+        return CHAT_PROMPT
+    return CHAT_PROMPT + PERSONA_WRAPPER.format(persona=persona[:PERSONA_MAX_CHARS])
 
 
 SOCIAL_URL_RE = re.compile(
@@ -399,9 +428,12 @@ class LLMService:
     """使用 Google Gemini。"""
 
     def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite", chat_model: str | None = None,
-                 fallback_models: list[str] | tuple[str, ...] = ()):
+                 fallback_models: list[str] | tuple[str, ...] = (), persona: str | None = None):
         """model：找地點、搜尋用（要穩、省額度）。chat_model：聊天用（可以用比較強的），沒給就跟 model 一樣。
-        fallback_models：model 忙碌、逾時、出錯或每日額度用完時，依序改用的備用模型。"""
+        fallback_models：model 忙碌、逾時、出錯或每日額度用完時，依序改用的備用模型。
+        persona：聊天的人格與說話風格（PERSONA_FILE 的內容）；只影響聊天，不影響找地點和搜尋。"""
+        self._chat_system = build_chat_system(persona)
+        self.has_persona = bool((persona or "").strip())
         # 一定要設逾時：沒設的話 Google 不回應就會永遠卡住（單位：毫秒）
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self._model = model
@@ -464,7 +496,7 @@ class LLMService:
         # 3.x 的模型會先「思考」，思考的 token 也算在 max_output_tokens 裡，所以上限要放寬；
         # 實際回覆長度由提示詞和 clip_reply 控制
         config = types.GenerateContentConfig(
-            system_instruction=CHAT_PROMPT,
+            system_instruction=self._chat_system,
             temperature=0.8,
             max_output_tokens=CHAT_MAX_OUTPUT_TOKENS,
             tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)] if tools else None,

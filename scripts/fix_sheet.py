@@ -113,7 +113,9 @@ async def main() -> None:
     if REORDER:
         target = SHEET_COLUMNS + [h for h in header if h not in SHEET_COLUMNS]  # 不認得的手動欄位放最後、保留
         backup = f"備份_{datetime.now():%Y%m%d_%H%M}"
-        ws.spreadsheet.duplicate_sheet(ws.id, new_sheet_name=backup)
+        # 備份放最後面：機器人讀的是「第一個工作表」，備份不能搶到第一個
+        ws.spreadsheet.duplicate_sheet(ws.id, insert_sheet_index=len(ws.spreadsheet.worksheets()),
+                                       new_sheet_name=backup)
         print(f"已備份到工作表「{backup}」")
         grid = [target] + [[d.get(h, "") for h in target] for d in data]
         ws.clear()
