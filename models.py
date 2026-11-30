@@ -31,7 +31,7 @@ class Place:
     author: str
     message_id: int
     added_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
-    # 來源（新欄位一律加在最後，舊資料才不會錯位）
+    # 來源（試算表的欄位順序在 services/storage.py 的 SHEET_COLUMNS；讀寫依標題名稱對位，順序可以調）
     source_type: str = ""   # maps / instagram / threads / youtube / web
     source_url: str = ""    # 當初貼的連結
     message_link: str = ""  # Discord 原訊息連結

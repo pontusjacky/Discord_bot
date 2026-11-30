@@ -82,3 +82,28 @@ def test_source_type_of_new_sites():
     assert source_type_of("https://blog.example.com/a") == "web"
     assert source_type_of("https://maps.app.goo.gl/x") == "maps"
     assert source_type_of("") == ""
+
+
+def test_sheet_columns_human_first_and_header_merge():
+    from services.storage import SHEET_COLUMNS, merge_header
+    assert SHEET_COLUMNS[:3] == ["name", "category", "address"]
+    assert SHEET_COLUMNS[-3:] == ["source_type", "place_id", "message_id"]
+    assert merge_header([]) == SHEET_COLUMNS
+    assert merge_header([""]) == SHEET_COLUMNS
+    # 舊表少了欄位：補在最後，既有欄位不動
+    old = ["name", "address", "place_id"]
+    merged = merge_header(old)
+    assert merged[:3] == old and set(merged) == set(SHEET_COLUMNS)
+
+
+def test_place_to_row_follows_header():
+    from services.storage import place_to_row
+    p = make("pid", name="一蘭", address="大阪")
+    assert place_to_row(p, ["address", "place_id", "手動加的欄", "name"]) == ["大阪", "pid", "", "一蘭"]
+
+
+def test_rows_to_places_any_column_order():
+    from services.storage import rows_to_places
+    rows = [["place_id", "category", "name", "message_id"], ["pid", "美食", "一蘭", "123"]]
+    p = rows_to_places(rows)[0]
+    assert (p.place_id, p.category, p.name, p.message_id) == ("pid", "美食", "一蘭", 123)

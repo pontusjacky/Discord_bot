@@ -14,6 +14,26 @@ from services.search import Expansion, search
 
 COLUMNS = [f.name for f in fields(Place)]
 
+# 試算表的欄位順序：給人看的放前面，程式用的（source_type、place_id、message_id）放最後。
+# 讀寫都依「標題列的名字」對位，所以試算表上手動調整欄位順序也不會錯位。
+SHEET_COLUMNS = ["name", "category", "address", "keywords", "url", "author", "added_at",
+                 "source_url", "message_link", "source_type", "place_id", "message_id"]
+assert sorted(SHEET_COLUMNS) == sorted(COLUMNS), "SHEET_COLUMNS 要包含 Place 的所有欄位"
+
+
+def merge_header(current: list[str]) -> list[str]:
+    """現有標題列 → 應有的標題列：空的就用 SHEET_COLUMNS；缺的欄位加在最後（不動既有欄位，資料才不會錯位）。
+    純函式，方便測試。"""
+    if not any(h.strip() for h in current):
+        return list(SHEET_COLUMNS)
+    return current + [c for c in SHEET_COLUMNS if c not in current]
+
+
+def place_to_row(place: Place, header: list[str]) -> list[str]:
+    """依標題列的順序排出一列資料；試算表裡多出來、程式不認得的欄位留空。"""
+    data = asdict(place)
+    return [str(data.get(h, "")) for h in header]
+
 
 class Storage(Protocol):
     async def add(self, place: Place) -> bool:
@@ -91,15 +111,20 @@ class SheetsStorage:
         self._ws = gc.open_by_key(sheet_id).sheet1
         self._lock = asyncio.Lock()
         self._ids: set[str] | None = None
+        self._header: list[str] = []
 
     def _ensure_header(self) -> None:
-        if self._ws.row_values(1) != COLUMNS:
-            self._ws.update([COLUMNS], "A1")
+        """讀標題列；缺欄位就補在最後（不會重排既有欄位）。"""
+        current = self._ws.row_values(1)
+        header = merge_header(current)
+        if header != current:
+            self._ws.update([header], "A1")
+        self._header = header
 
     async def _load_ids(self) -> set[str]:
         if self._ids is None:
             await asyncio.to_thread(self._ensure_header)
-            col = COLUMNS.index("place_id") + 1
+            col = self._header.index("place_id") + 1
             values = await asyncio.to_thread(self._ws.col_values, col)
             self._ids = set(values[1:])
         return self._ids
@@ -109,7 +134,8 @@ class SheetsStorage:
             ids = await self._load_ids()
             if place.place_id in ids:
                 return False
-            row = [str(asdict(place)[c]) for c in COLUMNS]
+            # 依試算表標題列的順序寫入（標題是 _load_ids 時讀的；有人手動改了欄位順序，重啟機器人後會重讀）
+            row = place_to_row(place, self._header)
             await asyncio.to_thread(self._ws.append_row, row, value_input_option="RAW")
             ids.add(place.place_id)
             return True

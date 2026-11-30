@@ -51,7 +51,7 @@ deploy/places-bot.service   # systemd 設定
 - 機器人權限只給：檢視頻道、傳送訊息、新增反應、讀取訊息歷史（不給管理員）
 - 安裝方式：只用「公會安裝」，Scopes 為 `bot` + `applications.commands`
 - Places API（New）：呼叫時一定要設 **field mask**，只拿 `displayName`、`formattedAddress`、`id` 等必要欄位，避免落入較貴的計價等級（分類用的 `primaryType`、`types` 屬同一等級；評分、價位屬較貴等級，不要加）
-- 分類（美食、景點、購物、住宿、其他）由 `services/categories.py` 依 Google `types` 用規則對應，不用 AI；寫在試算表最後一欄 `category`
+- 分類（美食、景點、購物、住宿、其他）由 `services/categories.py` 依 Google `types` 用規則對應，不用 AI；寫在試算表的 `category` 欄
 
 ## 安全規則（重要）
 
@@ -59,6 +59,7 @@ deploy/places-bot.service   # systemd 設定
 - 不要把 Token 或 Key 印到 log。
 - Places API Key 在 GCP 限制為只能呼叫 Places API，並限制來源 IP。
 - Google Sheets 服務帳號只共享那一份試算表。
+- 試算表欄位順序由 `services/storage.py` 的 `SHEET_COLUMNS` 決定（人看的在前、程式用的在後）；讀寫一律依標題名稱對位，新欄位補在最後。整理試算表用 `scripts/fix_sheet.py`（補缺格、`--reorder` 會先備份再重排）。
 - Sheets 認證由 `GOOGLE_AUTH` 決定：本機 `file`（讀 `Key/` 下的金鑰檔）；VM 上 `vm`（用 VM 綁定的服務帳號，存取範圍只開 spreadsheets，不放金鑰檔、不給 IAM 角色）。
 - 開發用與正式用機器人分開，各自一組 Token。
 
