@@ -11,7 +11,8 @@ from discord.ext import commands
 
 from cogs.errors import require_bot_channel
 from models import Place, PlaceCandidate
-from services.llm import ContextMessage, QuotaExceeded, find_social_urls
+from services.links import clean_url, find_post_urls
+from services.llm import ContextMessage, QuotaExceeded
 from services.maps import find_maps_urls, parse_maps_url
 
 log = logging.getLogger(__name__)
@@ -26,7 +27,7 @@ FIX_MAX = 10
 MAX_CANDIDATES = 10  # 選單一次最多列幾個候選（清單型貼文會用到比較多）
 MESSAGE_TIMEOUT = 150  # !scan / !fix 單則訊息最多處理幾秒，超過就略過（避免整個卡住）
 
-POST_WAIT_SECONDS = 60  # 收到 IG / Threads 連結後等多久再判斷（讓成員補充說明）
+POST_WAIT_SECONDS = 60  # 收到 IG / Threads / YouTube / 網頁連結後等多久再判斷（讓成員補充說明）
 CONTEXT_COUNT = 5      # 前、後各取幾則訊息當上下文
 CONTEXT_MINUTES = 30   # 只取時間差在這範圍內的訊息
 
@@ -36,7 +37,7 @@ class Outcome:
     saved: int = 0
     ambiguous: int = 0
     not_found: list[str] = field(default_factory=list)
-    post_unknown: bool = False  # 有 IG / Threads 連結但判斷不出地點
+    post_unknown: bool = False  # 有貼文／網頁連結但判斷不出地點
     saved_names: list[str] = field(default_factory=list)
 
 
@@ -191,13 +192,13 @@ class Places(commands.Cog):
             candidates = await self.bot.maps.resolve_maps_url(url)
             await self._handle_candidates(url, candidates, message, outcome, source_url=url)
 
-        # 2) IG / Threads 連結：LLM 綜合貼文摘要＋上下文，判斷是哪個地點 → Places Text Search
-        #    沒有這類連結的純文字不處理
-        post_urls = find_social_urls(text)
+        # 2) 其他連結（IG、Threads、YouTube、部落格、新聞…）：LLM 綜合連結摘要＋上下文，
+        #    判斷是哪個地點 → Places Text Search。沒有連結的純文字不處理
+        post_urls = find_post_urls(text)
         if post_urls and self.bot.llm:
             context = await self._context(message)
             queries = await self.bot.llm.places_from_posts(post_urls, context)
-            source = " ".join(u.split("?", 1)[0] for u in post_urls)  # 去掉 ?igsh= 等追蹤參數
+            source = " ".join(clean_url(u) for u in post_urls)  # IG / Threads 去掉 ?igsh= 等追蹤參數
             if not queries:
                 outcome.post_unknown = True
             for q in queries:
@@ -242,7 +243,7 @@ class Places(commands.Cog):
 
     @staticmethod
     def has_place_link(text: str) -> bool:
-        return bool(find_maps_urls(text) or find_social_urls(text))
+        return bool(find_maps_urls(text) or find_post_urls(text))
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -250,7 +251,7 @@ class Places(commands.Cog):
             return
         if message.content.startswith(self.bot.command_prefix):
             return
-        if find_social_urls(message.content) and self.bot.llm:
+        if find_post_urls(message.content) and self.bot.llm:
             # 等一下再處理，讓成員有時間補充「這間在台中」之類的說明
             await asyncio.sleep(POST_WAIT_SECONDS)
         try:
@@ -270,7 +271,7 @@ class Places(commands.Cog):
 
     @commands.command(name="scan")
     async def scan(self, ctx: commands.Context, count: int = SCAN_DEFAULT) -> None:
-        """從最舊的開始，處理 N 則還沒處理過的地點連結（Maps / IG / Threads）：!scan [數量]"""
+        """從最舊的開始，處理 N 則還沒處理過的地點連結（Maps / IG / Threads / YouTube / 網頁）：!scan [數量]"""
         source = self.bot.get_channel(self.channel_id)
         if source is None:
             await ctx.reply("找不到「想去的地點」頻道，請檢查 CHANNEL_ID 與權限。", mention_author=False)
@@ -346,7 +347,7 @@ class Places(commands.Cog):
                                                                  dict[str, str], str]:
         """請 AI 列候選 → Google 查正式資料。回傳（候選, 各自關鍵字, 各自理由, 來源連結）。"""
         maps_urls = find_maps_urls(message.content)
-        post_urls = find_social_urls(message.content)
+        post_urls = find_post_urls(message.content)
         candidates: list[PlaceCandidate] = []
         kw_map: dict[str, list[str]] = {}
         reasons: dict[str, str] = {}
@@ -372,7 +373,7 @@ class Places(commands.Cog):
             if results:
                 add(results[0], q.keywords, q.reason)
 
-        source = " ".join(u.split("?", 1)[0] for u in post_urls) or (maps_urls[0] if maps_urls else "")
+        source = " ".join(clean_url(u) for u in post_urls) or (maps_urls[0] if maps_urls else "")
         return candidates, kw_map, reasons, source
 
     @commands.command(name="fix", aliases=["處理"])

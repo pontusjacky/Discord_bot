@@ -35,3 +35,23 @@ def test_public_ips_allowed(ip):
 
 def test_find_urls_keeps_chinese_url():
     assert find_urls("https://zh.wikipedia.org/wiki/漢堡，好吃") == ["https://zh.wikipedia.org/wiki/漢堡"]
+
+
+def test_find_post_urls_excludes_maps_and_discord():
+    from services.links import find_post_urls
+    text = ("https://maps.app.goo.gl/abc https://www.instagram.com/p/XYZ/?igsh=1 "
+            "https://youtu.be/v1 https://blog.example.com/ramen https://tenor.com/view/x "
+            "https://discord.com/channels/1/2/3 https://cdn.discordapp.com/a.png")
+    assert find_post_urls(text) == ["https://www.instagram.com/p/XYZ/?igsh=1", "https://youtu.be/v1",
+                                    "https://blog.example.com/ramen"]
+
+
+def test_clean_url_and_site_label():
+    from services.links import clean_url, site_label
+    assert clean_url("https://www.instagram.com/p/XYZ/?igsh=1") == "https://www.instagram.com/p/XYZ/"
+    assert clean_url("https://www.youtube.com/watch?v=abc") == "https://www.youtube.com/watch?v=abc"
+    assert site_label("https://www.threads.com/@a/post/1") == "Threads 貼文"
+    assert site_label("https://youtu.be/abc") == "YouTube"
+    assert site_label("https://foo.com") == "連結"
+    assert format_preview("帳號", "內文", "IG 貼文") == "[IG 貼文：帳號｜內文]"
+    assert format_preview("", "", "IG 貼文") == "[IG 貼文]"

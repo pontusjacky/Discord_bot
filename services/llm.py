@@ -1,25 +1,26 @@
-"""IG / Threads 連結 → 判斷貼文介紹的是哪個地點（店名＋城市）。不 import discord。
+"""貼文／網頁連結 → 判斷介紹的是哪個地點（店名＋城市）；另有聊天、搜尋展開。不 import discord。
 
-地點判斷只處理含 IG / Threads 連結的訊息；沒有這類連結的純文字不送 LLM。
+地點判斷只處理含連結的訊息（IG、Threads、YouTube、部落格…；Maps 連結另外處理、不用 AI）；
+沒有連結的純文字不送 LLM。
 例外：chat() 只在成員標記機器人聊天時使用，回一句話（有字數上限）。
-LLM 綜合三種資訊判斷：貼文摘要（帳號、內文）、貼連結那則訊息的文字、頻道裡前後的對話。
+LLM 綜合三種資訊判斷：連結摘要（抓網頁一律經過 services/links.py）、貼連結那則訊息的文字、頻道裡前後的對話。
 原則：LLM 只產出查詢線索；名稱與地址一律以 Places API 為準。
 """
 from __future__ import annotations
 
 import asyncio
-import html
 import json
 import logging
 import re
 import time
 from dataclasses import dataclass
+from typing import Protocol
 
-import aiohttp
 from google import genai
 from google.genai import errors, types
 
 from models import PlaceQuery
+from services.links import LinkPreviewer, parse_og_meta  # noqa: F401（parse_og_meta 給舊程式／測試用）
 from services.search import clean_expansion
 
 log = logging.getLogger(__name__)
@@ -46,6 +47,8 @@ CHAT_PRIMARY_TIMEOUT_MS = 15_000  # 聊天模型幾毫秒沒回就換備用模�
 CHAT_MAX_OUTPUT_TOKENS = 2048  # 含「思考」的 token；實際回覆長度由 CHAT_MAX_CHARS 控制
 
 CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
+CHAT_RECOMMEND_MAX_CHARS = 300  # 有查資料推薦店家時的字數上限
+CHAT_RECOMMEND_MAX = 3  # 推薦店家最多幾間
 CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
 CHAT_HISTORY_LINE_MAX = 200  # 頻道歷史每則最多帶幾個字
 CHAT_HISTORY_COUNT = 20  # 聊天時帶幾則頻道最近的「有用」訊息當背景
@@ -58,15 +61,26 @@ CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的聊天夥伴�
 - 看不懂的內容（注音符號、錯字、沒頭沒尾的梗、不認識的詞）不要自己猜，直接問對方是什麼意思。
 - 用繁體中文、口語、友善、簡短地回答，最多 {CHAT_MAX_CHARS} 個字。
 - 不用 Markdown 標題、表格或長列表；不要 @ 任何人。
-- 只有店家的地址、營業時間、價格這類資訊不要編造；不確定就說不確定。
-- 你無法在聊天中查詢或修改記錄。只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
+- 談到具體店家時，只根據對話和連結摘要裡寫到的內容回答。摘要沒寫的評價、招牌菜、人潮、營業時間、價格都不要編，
+  不知道就直說「我只知道…」。一般常識（例如某種料理的特色）可以講。
+- 推薦店家：對方請你推薦店家、餐廳、景點，或問某個地區有什麼好吃好玩時，一定要先呼叫工具查，再根據結果推薦：
+  先用 search_saved_places 查大家存過的地點（優先推薦，因為是群組自己想去的），不夠再用 search_google_maps。
+  推薦的店名一定要來自工具結果，不要憑記憶推薦具體店名。
+  最多推薦 {CHAT_RECOMMEND_MAX} 間、全部不超過 {CHAT_RECOMMEND_MAX_CHARS} 字：每間一行，用「・店名：一句話理由」，不寫完整地址；
+  理由只能用工具結果裡的類型、關鍵字、地區，不要加結果裡沒有的特色。
+  工具沒有評分和價格：不要編分數或價錢，可以依店的類型講一般情況（例如「丼飯連鎖店通常比較便宜」），
+  想知道評價就請對方點 Google 地圖看。
+- 你在聊天裡不能記錄或修改地點，不要說「我幫你記下來」。想記錄的話，請對方把連結貼到「想去的地點」頻道。
+  只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
 
 訊息格式：
 - 每則訊息開頭的 [某某 說] 是發言者的 Discord 暱稱，只代表誰在說話。暱稱不是店名、不是話題，也不是訊息內容的一部分。
 - 你的回覆直接寫要說的話：不要加 [漢堡 說] 之類的開頭，也不要重複對方的訊息。
 - [圖片]、[影片]、[音訊]、[檔案：名稱]、[貼圖：名稱] 表示對方傳了這類東西，但你看不到內容。
   可以自然地回應（例如「我看不到圖片耶，裡面是什麼？」），不要假裝看過、也不要猜內容。
-- [連結：標題｜摘要] 是對方分享的網頁標題與摘要，你只知道這些，不要假裝看過整篇或整部影片；[連結] 是抓不到標題的網址。
+- 對方分享的連結會換成摘要，你只知道這些，不要假裝看過整篇、整部影片或所有照片：
+  [連結：標題｜摘要] 一般網頁；[YouTube：影片標題｜頻道]；[IG 貼文：帳號｜內文]、[Threads 貼文：帳號｜內文]；
+  [Google Maps：店名｜地址] 是 Google 地圖查到的正式資料；只有 [連結]、[IG 貼文] 等沒有內容的，代表抓不到。
 - 可能會附上【頻道最近的對話】當背景（由舊到新；[漢堡 說] 是你自己之前說的話；「（回應某人的指令）」是你回應 /random、/list 的結果）。
   用它來理解話題和指代，平常只回覆最後【標記你的訊息】，不要逐則評論前面的對話。
 
@@ -86,14 +100,14 @@ SOCIAL_URL_RE = re.compile(
     r")/?[^\s<>]*",
     re.I,
 )
-# 用機器人 UA：IG / Threads 對它會回傳 og 摘要；偽裝瀏覽器反而拿不到
-FETCH_UA = "Mozilla/5.0 (compatible; places-bot)"
 
-SYSTEM_PROMPT = """你在協助朋友群組整理「想去的地點」。成員會在頻道貼 Instagram 或 Threads 貼文連結，通常是在介紹某個店家、餐廳或景點。
+SYSTEM_PROMPT = """你在協助朋友群組整理「想去的地點」。成員會在頻道貼連結（Instagram、Threads、YouTube、部落格、新聞、
+Facebook 等），通常是在介紹某個店家、餐廳或景點。
 你的任務：判斷每個連結介紹的是哪個地點，輸出可以拿去 Google 地圖搜尋的線索。
 
 可用的資訊：
-1. 【貼文摘要】貼文帳號與內文（可能抓不到）。內文常出現店名、📍地址、所在城市、#hashtag。
+1. 【貼文摘要】連結的摘要（可能抓不到）：IG / Threads 是帳號與內文；YouTube 是影片標題與頻道；網頁是標題與描述。
+   內文或標題常出現店名、📍地址、所在城市、#hashtag。
 2. 【貼連結的訊息】成員貼連結時寫的文字，例如「這間台中的好想去」、「第二張那間」。
 3. 【前後對話】同頻道前後的訊息，可能補充城市、店名，或說明想去的是貼文裡的哪一間。
 
@@ -101,7 +115,8 @@ SYSTEM_PROMPT = """你在協助朋友群組整理「想去的地點」。成員�
 - 以貼文內容為主，用成員的文字與對話判斷他們指的是哪個地點、在哪個城市。
 - 成員的文字和貼文衝突時（例如貼文介紹多間，成員只說想去其中一間），以成員的意思為準。
 - 貼文介紹多個地點且成員沒指定時，全部列出。
-- 帳號名稱本身常常就是店名（例如 @xxx_cafe），可以當作線索。
+- 帳號名稱本身常常就是店名（例如 @xxx_cafe），可以當作線索；YouTube 頻道名稱通常是美食部落客，不是店名。
+- 連結內容和地點無關（例如音樂、迷因、新聞時事）時，回傳空陣列。
 - name 填店名或景點名；city 填城市或地區，不確定就留空字串。不要輸出地址。
 - keywords：2～5 個繁體中文短關鍵字，描述這個地點的類型與特色（例如「拉麵」「沾麵」「夜景」「親子」「甜點」），取自貼文與對話，不要放店名和城市。
 - 看不出具體地點（例如抓不到貼文內容、成員也沒提店名）時，回傳空陣列，不要猜。"""
@@ -203,10 +218,6 @@ EXPAND_SCHEMA = {
 }
 EXPAND_CACHE_MAX = 500  # 記住多少個搜尋詞的展開結果（重啟會清空）
 
-_META_TAG_RE =re.compile(r"<meta\b[^>]*>", re.I)
-_ATTR_RE = re.compile(r'(property|name|content)\s*=\s*"([^"]*)"|(property|name|content)\s*=\s*\'([^\']*)\'', re.I)
-
-
 @dataclass
 class ContextMessage:
     author: str
@@ -230,20 +241,6 @@ def find_social_urls(text: str) -> list[str]:
     for m in SOCIAL_URL_RE.finditer(text):
         seen.setdefault(m.group(0).rstrip(").,>"), None)
     return list(seen)
-
-
-def parse_og_meta(page: str) -> dict[str, str]:
-    """從 HTML 取 og:title / og:description（屬性順序不拘），並還原 HTML 實體。"""
-    out: dict[str, str] = {}
-    for tag in _META_TAG_RE.findall(page):
-        attrs = {}
-        for m in _ATTR_RE.finditer(tag):
-            key = (m.group(1) or m.group(3)).lower()
-            attrs[key] = m.group(2) if m.group(2) is not None else m.group(4)
-        prop = attrs.get("property") or attrs.get("name") or ""
-        if prop in ("og:title", "og:description") and attrs.get("content"):
-            out[prop[3:]] = html.unescape(attrs["content"])
-    return out
 
 
 def build_prompt(previews: dict[str, dict[str, str]], context: list[ContextMessage]) -> str:
@@ -303,6 +300,65 @@ def strip_speaker_tags(text: str, me: str = "漢堡") -> str:
     return "\n".join(lines).strip()
 
 
+class ChatTools(Protocol):
+    """聊天時給 AI 查資料用的工具（由 cogs/chat.py 實作，因為要用到試算表與 Google 地圖）。"""
+
+    async def search_saved_places(self, query: str) -> str: ...
+
+    async def search_google_maps(self, query: str) -> str: ...
+
+
+CHAT_TOOL_ROUNDS = 2  # 聊天時最多幾輪工具呼叫（查完再查）
+CHAT_TOOL_CALLS_PER_ROUND = 3  # 每輪最多執行幾個工具呼叫
+CHAT_TOOL_RESULT_MAX = 1500  # 工具結果最多回給 AI 幾個字
+
+CHAT_TOOL_DECLARATIONS = [
+    types.FunctionDeclaration(
+        name="search_saved_places",
+        description="查群組試算表裡大家存過、想去的地點（店名、地址、關鍵字、誰存的）。推薦店家時優先用這個。",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"query": {
+                "type": "string",
+                "description": "地區或類型，空白代表「且」、| 代表「或」。地址可能是中文、日文或英文，"
+                               "所以地名請多寫幾種，例如「三宮 | 神戶 | Kobe」、「大阪 | Osaka 拉麵」。",
+            }},
+            "required": ["query"],
+        },
+    ),
+    types.FunctionDeclaration(
+        name="search_google_maps",
+        description="在 Google 地圖找真實存在的店家或景點，回傳店名、地址、類型（沒有評分和價格）。",
+        parameters_json_schema={
+            "type": "object",
+            "properties": {"query": {
+                "type": "string",
+                "description": "要包含地區和類型，例如「神戶三宮 便宜 午餐」「台北中山 拉麵」。",
+            }},
+            "required": ["query"],
+        },
+    ),
+]
+
+
+async def run_chat_tool(tools: ChatTools, name: str, args: dict) -> str:
+    """執行 AI 要求的工具；名稱不對或出錯時回傳說明文字（不丟例外，讓 AI 照常回答）。"""
+    query = str(args.get("query") or "").strip()
+    if not query:
+        return "沒有給查詢內容。"
+    func = {"search_saved_places": tools.search_saved_places,
+            "search_google_maps": tools.search_google_maps}.get(name)
+    if func is None:
+        return f"沒有 {name} 這個工具。"
+    try:
+        result = await func(query)
+    except Exception:  # noqa: BLE001
+        log.exception("聊天工具 %s 執行失敗", name)
+        return "查詢失敗。"
+    log.info("聊天工具 %s(%s)", name, query)
+    return result[:CHAT_TOOL_RESULT_MAX]
+
+
 def clip_reply(text: str, limit: int = CHAT_MAX_CHARS) -> str:
     """去頭尾空白，超過 limit 個字就截斷並加「…」。"""
     text = (text or "").strip()
@@ -323,6 +379,12 @@ class LLMService:
         self._chat_model = chat_model or model
         self._chat_blocked_until = 0.0  # 聊天模型暫停使用到這個時間（time.monotonic）
         self._expand_cache: dict[str, list[list[str]]] = {}
+        self._links = LinkPreviewer()  # 抓連結摘要（有快取、只連公開網址）
+
+    @property
+    def links(self) -> LinkPreviewer:
+        """給聊天共用，同一個連結不用抓兩次。"""
+        return self._links
 
     @property
     def chat_model_in_use(self) -> str:
@@ -343,66 +405,83 @@ class LLMService:
         return {t: self._expand_cache[t] for t in terms if t in self._expand_cache}
 
     async def fetch_preview(self, url: str) -> dict[str, str]:
-        """抓 IG / Threads 貼文的 og 摘要（帳號、內文）。私人帳號或被擋時回傳空 dict。"""
-        clean = url.split("?", 1)[0]  # 去掉 ?igsh= 等追蹤參數
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
-                async with http.get(clean, headers={"User-Agent": FETCH_UA, "Accept-Language": "zh-TW,zh;q=0.9"}) as resp:
-                    if resp.status != 200:
-                        return {}
-                    page = await resp.text(errors="ignore")
-        except (aiohttp.ClientError, TimeoutError):
-            return {}
-        return parse_og_meta(page)
+        """抓連結的摘要（IG / Threads 是帳號與內文；YouTube 是標題與頻道；一般網頁是標題與描述）。
+        經過 services/links.py（只連公開網址）。抓不到回傳空 dict。"""
+        return await self._links.fetch_meta(url)
 
     async def places_from_posts(self, urls: list[str], context: list[ContextMessage]) -> list[PlaceQuery]:
-        """IG / Threads 連結＋上下文 → 地點查詢線索。"""
-        previews = {url: await self.fetch_preview(url) for url in urls[:3]}
+        """貼文／網頁連結（IG、Threads、YouTube、部落格…）＋上下文 → 地點查詢線索。"""
+        previews = await self._links.fetch_many(urls)
         if not any(previews.values()):
-            log.info("抓不到貼文內容，只用文字判斷")
+            log.info("抓不到連結內容，只用文字判斷")
         return await self._ask(build_prompt(previews, context))
 
     async def suggest_places(self, urls: list[str], context: list[ContextMessage],
                              hints: list[str] | None = None) -> list[PlaceQuery]:
         """給 !fix 用：判斷不出來的訊息，請 AI 放寬標準列出最多 5 個候選（附理由），讓使用者選。"""
-        previews = {url: await self.fetch_preview(url) for url in urls[:3]}
+        previews = await self._links.fetch_many(urls)
         content = build_prompt(previews, context)
         if hints:
             content += "\n\n【其他線索】\n" + "\n".join(f"- {h}" for h in hints)
         return (await self._ask(content, SUGGEST_PROMPT, SUGGEST_SCHEMA))[:MAX_SUGGESTIONS]
 
-    async def chat(self, text: str, author: str = "",
-                   history: list[ContextMessage] | None = None) -> str | None:
+    async def chat(self, text: str, author: str = "", history: list[ContextMessage] | None = None,
+                   tools: ChatTools | None = None) -> str | None:
         """聊天：回一句話（最多 CHAT_MAX_CHARS 字）。history 是頻道最近的對話（由舊到新）。
-        先用聊天模型；它額度用完、太頻繁或出錯時，改用備用模型（找地點用的那個），並暫停聊天模型一段時間。
-        失敗回 None；備用模型的每日額度也用完時丟 QuotaExceeded。"""
+        tools：給 AI 查資料用（試算表、Google 地圖）。AI 覺得需要時會呼叫，結果再交回給它回答（最多 CHAT_TOOL_ROUNDS 輪）。
+        失敗回 None；所有模型的每日額度都用完時丟 QuotaExceeded。"""
         # 3.x 的模型會先「思考」，思考的 token 也算在 max_output_tokens 裡，所以上限要放寬；
         # 實際回覆長度由提示詞和 clip_reply 控制
         config = types.GenerateContentConfig(
             system_instruction=CHAT_PROMPT,
             temperature=0.8,
             max_output_tokens=CHAT_MAX_OUTPUT_TOKENS,
+            tools=[types.Tool(function_declarations=CHAT_TOOL_DECLARATIONS)] if tools else None,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         )
-        content = build_chat_prompt(author, text, history)
-        response = None
+        contents: list[types.Content] = [
+            types.Content(role="user", parts=[types.Part.from_text(text=build_chat_prompt(author, text, history))])
+        ]
+        used_tools = False
+        for round_no in range(CHAT_TOOL_ROUNDS + 1):
+            if tools and round_no == CHAT_TOOL_ROUNDS:
+                # 查夠了：最後一輪禁止再呼叫工具，一定要回答
+                config = config.model_copy(update={"tool_config": types.ToolConfig(
+                    function_calling_config=types.FunctionCallingConfig(mode="NONE"))})
+            response = await self._chat_generate(contents, config)
+            if response is None:
+                return None
+            calls = list(response.function_calls or []) if tools else []
+            if not calls:
+                break
+            contents.append(response.candidates[0].content)  # 保留模型的呼叫（含 thought signature）
+            parts = []
+            for call in calls[:CHAT_TOOL_CALLS_PER_ROUND]:
+                result = await run_chat_tool(tools, call.name, dict(call.args or {}))
+                parts.append(types.Part.from_function_response(name=call.name, response={"result": result}))
+            contents.append(types.Content(role="user", parts=parts))
+            used_tools = True
+        limit = CHAT_RECOMMEND_MAX_CHARS if used_tools else CHAT_MAX_CHARS  # 推薦店家需要多一點字
+        try:
+            reply = clip_reply(strip_speaker_tags(response.text or ""), limit)
+        except (AttributeError, ValueError):
+            return None
+        return reply or None
+
+    async def _chat_generate(self, contents, config: types.GenerateContentConfig):
+        """聊天的一次呼叫：先用聊天模型；它額度用完、太頻繁或出錯時，改用 LLM_MODEL（含備用模型），
+        並暫停聊天模型一段時間。"""
         if self._chat_model != self._model and time.monotonic() >= self._chat_blocked_until:
             # 聊天要即時：比較短的逾時、不重試、429 不等待，失敗就直接換備用模型
             fast = config.model_copy(update={"http_options": types.HttpOptions(timeout=CHAT_PRIMARY_TIMEOUT_MS)})
             try:
-                response = await self._generate(content, fast, model=self._chat_model, patient=False)
-                if response is None:
-                    self._block_chat_model("error")
+                response = await self._generate(contents, fast, model=self._chat_model, patient=False)
+                if response is not None:
+                    return response
+                self._block_chat_model("error")
             except RateLimited as e:
                 self._block_chat_model("daily" if e.daily else "minute")
-        if response is None:
-            response = await self._generate(content, config)
-        if response is None:
-            return None
-        try:
-            reply = clip_reply(strip_speaker_tags(response.text or ""))
-        except (AttributeError, ValueError):
-            return None
-        return reply or None
+        return await self._generate(contents, config, quick=True)
 
     async def _ask(self, content: str, system: str = SYSTEM_PROMPT,
                    schema: dict = OUTPUT_SCHEMA) -> list[PlaceQuery]:
@@ -437,17 +516,26 @@ class LLMService:
         return list(self._fallbacks)
 
     async def _generate(self, content: str, config: types.GenerateContentConfig,
-                        model: str | None = None, patient: bool = True):
+                        model: str | None = None, patient: bool = True, quick: bool = False):
         """呼叫 Gemini。沒指定 model 時：先用主模型（含重試），失敗或每日額度用完就依序改用備用模型。
         全部失敗回 None；全部都是每日額度用完才丟 QuotaExceeded。
-        指定 model 或 patient=False 時只呼叫那一個模型（見 _generate_one）。"""
+        指定 model 或 patient=False 時只呼叫那一個模型（見 _generate_one）。
+        quick=True（聊天用）：每個模型最多等 CHAT_PRIMARY_TIMEOUT_MS、不重試、429 不等待，直接換下一個模型。"""
         if model is not None or not patient:
             return await self._generate_one(content, config, model or self._model, patient)
+        if quick:
+            config = config.model_copy(update={"http_options": types.HttpOptions(timeout=CHAT_PRIMARY_TIMEOUT_MS)})
         quota_error: QuotaExceeded | None = None
         all_quota = True
         for m in [self._model, *self._fallbacks]:
             try:
-                response = await self._generate_one(content, config, m, patient=True)
+                response = await self._generate_one(content, config, m, patient=not quick)
+            except RateLimited as e:  # quick 模式的 429
+                if e.daily:
+                    quota_error = e
+                else:
+                    all_quota = False
+                continue
             except QuotaExceeded as e:
                 quota_error = e
                 continue

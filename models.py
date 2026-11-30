@@ -28,7 +28,7 @@ class Place:
     message_id: int
     added_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
     # 來源（新欄位一律加在最後，舊資料才不會錯位）
-    source_type: str = ""   # maps / instagram / threads
+    source_type: str = ""   # maps / instagram / threads / youtube / web
     source_url: str = ""    # 當初貼的連結
     message_link: str = ""  # Discord 原訊息連結
     keywords: str = ""      # 關鍵字，以「、」分隔（Google 類型＋貼文特色）
@@ -59,9 +59,11 @@ def source_type_of(url: str) -> str:
         return "instagram"
     if "threads.net" in u or "threads.com" in u:
         return "threads"
+    if "youtube.com" in u or "youtu.be" in u:
+        return "youtube"
     if "goo.gl" in u or "google." in u:
         return "maps"
-    return ""
+    return "web" if u.startswith("http") else ""
 
 
 @dataclass

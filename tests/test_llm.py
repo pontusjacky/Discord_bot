@@ -97,7 +97,7 @@ async def test_chat_falls_back_when_chat_model_rate_limited():
     svc = LLMService("fake-key", "lite", "smart")
     calls = []
 
-    async def fake_generate(content, config, model=None, patient=True):
+    async def fake_generate(content, config, model=None, patient=True, quick=False):
         calls.append(model or "lite")
         if model == "smart":
             raise RateLimited("smart", daily=True)
@@ -149,3 +149,60 @@ def test_strip_speaker_tags():
     assert strip_speaker_tags("[濃厚魚介 說] 那吃什麼好\n\n「ㄌㄨㄞˋ」是什麼意思？") == "「ㄌㄨㄞˋ」是什麼意思？"
     assert strip_speaker_tags("x 等於 4") == "x 等於 4"
     assert strip_speaker_tags("我覺得 [漢堡 說] 不在開頭就不動") == "我覺得 [漢堡 說] 不在開頭就不動"
+
+
+class _Call:
+    def __init__(self, name, args):
+        self.name, self.args = name, args
+
+
+class _ToolResp:
+    """第一次回傳工具呼叫，第二次回傳文字。"""
+    def __init__(self, calls=None, text=""):
+        from google.genai import types
+        self.function_calls = calls
+        self.text = text
+        self.candidates = [type("C", (), {"content": types.Content(role="model", parts=[])})()]
+
+
+@pytest.mark.asyncio
+async def test_chat_runs_tools_then_answers():
+    from services.llm import CHAT_MAX_CHARS, LLMService
+    svc = LLMService("fake-key", "lite")
+    seen = []
+
+    class Tools:
+        async def search_saved_places(self, query):
+            seen.append(("saved", query))
+            return "一蘭｜大阪｜拉麵"
+
+        async def search_google_maps(self, query):
+            seen.append(("maps", query))
+            return ""
+
+    replies = [_ToolResp([_Call("search_saved_places", {"query": "大阪 拉麵"})]),
+               _ToolResp(text="・一蘭：" + "好吃" * 100)]
+
+    async def fake_generate(content, config, model=None, patient=True, quick=False):
+        return replies.pop(0)
+
+    svc._generate = fake_generate
+    reply = await svc.chat("推薦大阪拉麵", "小明", [], Tools())
+    assert seen == [("saved", "大阪 拉麵")]
+    assert reply.startswith("・一蘭") and CHAT_MAX_CHARS < len(reply) <= 300  # 有查資料：放寬字數
+
+
+@pytest.mark.asyncio
+async def test_run_chat_tool_handles_bad_input():
+    from services.llm import run_chat_tool
+
+    class Tools:
+        async def search_saved_places(self, query):
+            raise RuntimeError("boom")
+
+        async def search_google_maps(self, query):
+            return "ok"
+
+    assert await run_chat_tool(Tools(), "search_saved_places", {"query": "x"}) == "查詢失敗。"
+    assert await run_chat_tool(Tools(), "nope", {"query": "x"}) == "沒有 nope 這個工具。"
+    assert await run_chat_tool(Tools(), "search_google_maps", {}) == "沒有給查詢內容。"

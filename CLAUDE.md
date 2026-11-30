@@ -7,10 +7,10 @@
 1. 監聽「想去的地點」頻道的新訊息；`!scan` 指令可補抓歷史訊息（`channel.history()`）。
 2. 依訊息類型抽出地點：
    - **Google Maps 連結**（`maps.app.goo.gl`、`google.com/maps`）：展開短網址 → 呼叫 Google Places API 取得正式名稱、地址、`place_id`。**這條路不使用 AI。**
-   - **IG / Threads 貼文連結**：抓貼文的 og 摘要，連同貼連結那則訊息與前後對話（前後各 5 則、30 分鐘內）交給 LLM，判斷貼文介紹的是哪個地點，輸出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。即時訊息會先等 60 秒，讓成員補充說明。
+   - **其他連結（IG、Threads、YouTube、部落格、新聞…）**：抓連結摘要（一律經過 `services/links.py`，只連公開網址；YouTube 用 oEmbed），連同貼連結那則訊息與前後對話（前後各 5 則、30 分鐘內）交給 LLM，判斷連結介紹的是哪個地點（和地點無關的連結回傳空、標 ❓），輸出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。即時訊息會先等 60 秒，讓成員補充說明。
    - **沒有連結的純文字**：不處理，不送 LLM。
    - **例外：搜尋**：`/list`、`/random` 的搜尋字送 LLM 展開成多語寫法（固定 JSON 格式，結果有快取）；且／或 由 `services/search.py` 程式處理，不交給 AI。
-   - **例外：聊天**：成員標記機器人時（`cogs/chat.py`），把那句話連同同頻道最近 20 則有用的訊息（60 分鐘內）送 LLM 回一句話（字數上限 `CHAT_MAX_CHARS`、每人冷卻）。不會記錄地點。
+   - **例外：聊天**：成員標記機器人時（`cogs/chat.py`），把那句話連同同頻道最近 20 則有用的訊息（60 分鐘內）送 LLM 回一句話（字數上限 `CHAT_MAX_CHARS`、每人冷卻）。會讀標記那則裡的連結摘要（Maps 用 Places API 查店名地址），但不會記錄地點；記錄只在「想去的地點」頻道。推薦店家時，AI 會用 function calling 先查試算表（`search_saved_places`）與 Google 地圖（`search_google_maps`，每次聊天最多 2 次、field mask 不變），推薦的店名必須來自查詢結果。評分／價格目前不提供（Places 的評分欄位較貴；Gemini 的 Google 搜尋在免費方案沒有額度）。
    - **原則：AI 只負責理解文字，名稱和地址一律以 Places API 回傳的資料為準，不採用 AI 產生的地址。**
    - 查不到或有多個候選結果時，在 Discord 回覆讓使用者確認，不要自己猜。
 3. 寫入儲存（暫定 Google Sheets），以 `place_id` 去重。

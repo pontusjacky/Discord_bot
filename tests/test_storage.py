@@ -73,3 +73,12 @@ def test_filter_multiple_terms_all_must_match():
     assert filter_by_area(places, "大阪 拉麵") == [a]
     assert filter_by_area(places, "大阪　拉麵") == [a]  # 全形空白
     assert filter_by_area(places, "  ") == places
+
+
+def test_source_type_of_new_sites():
+    from models import source_type_of
+    assert source_type_of("https://youtu.be/abc") == "youtube"
+    assert source_type_of("https://www.youtube.com/watch?v=1") == "youtube"
+    assert source_type_of("https://blog.example.com/a") == "web"
+    assert source_type_of("https://maps.app.goo.gl/x") == "maps"
+    assert source_type_of("") == ""

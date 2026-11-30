@@ -2,12 +2,14 @@
 
 - 回覆字數上限見 services/llm.py 的 CHAT_MAX_CHARS。
 - 每人有冷卻時間，避免洗版或吃光 Gemini 免費額度。
-- 含地點連結的訊息交給 places cog 處理，這裡不回。
+- 聊天只負責回話、不記錄地點；記錄地點只在「想去的地點」頻道由 places cog 處理（兩者互不影響）。
 - 不在「想去的地點」頻道發言：在那裡被標記時，改到機器人頻道回覆並附原訊息連結。
 - 會帶上同頻道最近幾則訊息（含機器人自己的回覆）當背景，讓 AI 接得上話題。
 - 只標記沒打字時，把同一人 2 分鐘內的上一則訊息當成問題（先打字、再補 @漢堡 也可以）。
 - 圖片、影片、檔案、貼圖：AI 看不到內容，改成 [圖片]、[檔案：名稱] 等標記，讓它知道對方傳了東西。
-- 標記它的那則裡的一般連結：先抓網頁標題與摘要（services/links.py），改成 [連結：標題｜摘要]。
+- 標記它的那則裡的連結：先抓摘要再交給 AI。
+  Google Maps → [Google Maps：店名｜地址]（Places API）；IG / Threads → [IG 貼文：帳號｜內文]；
+  YouTube → [YouTube：標題｜頻道]；其他網頁 → [連結：標題｜摘要]（services/links.py）。
 """
 from __future__ import annotations
 
@@ -19,8 +21,11 @@ import discord
 from discord.ext import commands
 
 from services.links import LinkPreviewer, find_urls
-from services.llm import CHAT_HISTORY_COUNT, CHAT_HISTORY_MINUTES, ContextMessage, QuotaExceeded, find_social_urls
+from services.llm import CHAT_HISTORY_COUNT, CHAT_HISTORY_MINUTES, ContextMessage, QuotaExceeded
 from services.maps import find_maps_urls
+from services.storage import filter_by_area
+
+MAX_MAPS_LINKS = 2  # 聊天時一則訊息最多查幾個 Maps 連結（每個都要呼叫 Places API）
 
 log = logging.getLogger(__name__)
 
@@ -95,11 +100,46 @@ def context_text(text: str, prefix: str = "!", tags: list[str] = ()) -> str:
     return " ".join(x for x in [words, *tags] if x)
 
 
+class ChatToolbox:
+    """聊天時給 AI 查資料用（實作 services.llm.ChatTools）。每次聊天建立一個，用來限制 Google 地圖查詢次數。"""
+
+    MAX_SAVED = 8  # 試算表最多回傳幾筆
+    MAX_MAPS_RESULTS = 5
+    MAX_MAPS_CALLS = 2  # 每次聊天最多查幾次 Google 地圖（每次都是一次 Places API 計費）
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.maps_calls = 0
+
+    async def search_saved_places(self, query: str) -> str:
+        places = filter_by_area(await self.bot.storage.all(), query)
+        if not places:
+            return f"試算表裡沒有符合「{query}」的地點。"
+        lines = [f"{p.name}｜{p.address}｜{p.keywords or '無關鍵字'}｜{p.author} 存的" for p in places[:self.MAX_SAVED]]
+        more = f"\n（共 {len(places)} 筆，只列前 {self.MAX_SAVED} 筆）" if len(places) > self.MAX_SAVED else ""
+        return "\n".join(lines) + more
+
+    async def search_google_maps(self, query: str) -> str:
+        if not self.bot.maps:
+            return "沒有設定 Google 地圖，無法查詢。"
+        if self.maps_calls >= self.MAX_MAPS_CALLS:
+            return "這次已經查太多次 Google 地圖了，請用目前的結果回答。"
+        self.maps_calls += 1
+        results = await self.bot.maps.text_search(query, max_results=self.MAX_MAPS_RESULTS)
+        if not results:
+            return f"Google 地圖找不到「{query}」。"
+        return "\n".join(f"{c.name}｜{c.address}｜{c.category or '未分類'}" for c in results)
+
+
 class Chat(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._cooldown = commands.CooldownMapping.from_cooldown(1, COOLDOWN_SECONDS, commands.BucketType.user)
-        self._links = LinkPreviewer()
+        self._own_links = LinkPreviewer()  # 沒有 AI 時才會用到；有 AI 就跟記錄地點共用快取
+
+    @property
+    def _links(self) -> LinkPreviewer:
+        return self.bot.llm.links if self.bot.llm else self._own_links
 
     @staticmethod
     def _tags(m: discord.Message) -> list[str]:
@@ -116,12 +156,31 @@ class Chat(commands.Cog):
             text = text.replace(f"@{name}", "")
         return tidy(text)
 
+    async def _maps_preview(self, url: str) -> str:
+        """Google Maps 連結 → [Google Maps：店名｜地址]（用 Places API，名稱地址以 Google 為準）。"""
+        if not self.bot.maps:
+            return "[Google Maps 連結]"
+        try:
+            found = await self.bot.maps.resolve_maps_url(url)
+        except Exception:  # noqa: BLE001 — 查不到就只說是 Maps 連結
+            log.info("聊天：Maps 連結查詢失敗")
+            found = []
+        if not found:
+            return "[Google Maps 連結]"
+        if len(found) == 1:
+            return f"[Google Maps：{found[0].name}｜{found[0].address}]"
+        return "[Google Maps：可能是 " + "、".join(c.name for c in found[:3]) + "]"
+
     async def _with_link_previews(self, text: str) -> str:
-        """把一般連結換成 [連結：標題｜摘要]。"""
+        """把連結換成摘要：Maps 查 Places API，其他（IG、Threads、YouTube、網頁）抓標題與內文。"""
         urls = find_urls(text)
         if not urls:
             return text
-        previews = await self._links.previews(urls)
+        maps = [u for u in find_maps_urls(text) if u in urls][:MAX_MAPS_LINKS]
+        others = [u for u in urls if u not in find_maps_urls(text)]
+        previews = await self._links.previews(others)
+        for url in maps:
+            previews[url] = await self._maps_preview(url)
         for url in sorted(urls, key=len, reverse=True):  # 長的先換，避免短網址是長網址的開頭
             text = text.replace(url, previews.get(url, "[連結]"))
         return text
@@ -182,15 +241,15 @@ class Chat(commands.Cog):
 
     async def _previous_from_author(self, message: discord.Message) -> discord.Message | None:
         """「先打字、再補一則 @漢堡」：找同一人 PREVIOUS_SECONDS 秒內的上一則訊息。
-        中間若有別人插話也沒關係，只看這個人自己的上一則；有地點連結的不算（交給 places cog）。"""
+        中間若有別人插話也沒關係，只看這個人自己的上一則（可以是只有連結的訊息）。"""
         since = message.created_at - timedelta(seconds=PREVIOUS_SECONDS)
         try:
             async for m in message.channel.history(limit=10, before=message, after=since, oldest_first=False):
                 if m.author != message.author:
                     continue
-                if find_maps_urls(m.content) or find_social_urls(m.content):
-                    return None  # 地點連結交給 places cog
-                return m if self._useful_text(m) else None  # 指令（!list…）不算問題
+                if m.content.startswith(self.bot.command_prefix):
+                    return None  # 指令（!list…）不算問題
+                return m if (self._words(m) or self._tags(m)) else None
         except discord.HTTPException:
             pass
         return None
@@ -219,8 +278,7 @@ class Chat(commands.Cog):
             return
         if message.content.startswith(self.bot.command_prefix):
             return
-        if find_maps_urls(message.content) or find_social_urls(message.content):
-            return  # 地點連結交給 places cog
+        # 有地點連結也照樣聊天；在「想去的地點」頻道的話，places cog 會另外記錄
 
         words, tags = self._words(message), self._tags(message)
         anchor = message  # 問題所在的那則訊息；頻道歷史從它之前開始抓
@@ -255,7 +313,7 @@ class Chat(commands.Cog):
                       anchor: discord.Message) -> str | None:
         text = " ".join(x for x in [await self._with_link_previews(words), *tags] if x)
         history = await self._history(anchor)
-        return await self.bot.llm.chat(text, message.author.display_name, history)
+        return await self.bot.llm.chat(text, message.author.display_name, history, ChatToolbox(self.bot))
 
 
 async def setup(bot) -> None:
