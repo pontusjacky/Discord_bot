@@ -19,6 +19,7 @@ from google import genai
 from google.genai import errors, types
 
 from models import PlaceQuery
+from services.search import clean_expansion
 
 log = logging.getLogger(__name__)
 
@@ -32,6 +33,7 @@ class QuotaExceeded(Exception):
 
 CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
 CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
+CHAT_HISTORY_LINE_MAX = 200  # 頻道歷史每則最多帶幾個字
 CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的地點機器人，平常負責記錄大家想去的店家和景點。
 現在有成員標記你聊天，請：
 - 你可以聊任何話題、回答一般知識問題（數學、科學、生活、閒聊等），用簡單易懂的方式說明，直接回答重點。
@@ -39,6 +41,8 @@ CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的地點機器�
 - 不用 Markdown 標題、表格或長列表；不要 @ 任何人。
 - 只有店家的地址、營業時間、價格這類資訊不要編造；不確定就說不確定。
 - 你無法在聊天中查詢或修改記錄。只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
+- 可能會附上【頻道最近的對話】當背景（由舊到新，「漢堡」是你自己之前說的話）。用它來理解話題和指代，
+  但只回覆最後【標記你的訊息】；不要逐則評論前面的對話。
 """
 
 
@@ -129,6 +133,43 @@ SUGGEST_SCHEMA = {
     "additionalProperties": False,
 }
 
+# /list、/random 搜尋：把每個搜尋詞展開成「概念 → 各種寫法」。且／或 由程式處理（services/search.py），不交給 AI。
+EXPAND_PROMPT = """你在協助搜尋朋友群組記錄的「想去的地點」資料。
+每筆資料有：店名、地址（Google 地圖格式，多為繁體中文，也可能是日文、英文、韓文）、類型與關鍵字（多為繁體中文）。
+使用者會給你幾個搜尋詞，請對「每一個」搜尋詞：
+1. 拆成獨立的概念：例如「大阪拉麵」→ 大阪、拉麵；「台北咖啡廳」→ 台北、咖啡廳。本來就是單一概念就不要拆。
+2. 每個概念列出資料裡可能出現的寫法，最多 8 個：原文、繁體／簡體、日文漢字或假名、韓文、英文、常見別名。
+   只有「甜點、美食、景點」這種很籠統的類別詞，才可以加上它底下的具體種類，例如 甜點 → 甜品、蛋糕、冰淇淋、dessert。
+3. 同一個概念裡只能放「同一件事」的不同寫法，不要放相關但不同的東西：
+   咖啡廳 不要加 甜點、下午茶；拉麵 不要加 麵、餐廳；大阪 不要加 日本、關西、難波。
+4. term 欄位必須原封不動照抄使用者給的搜尋詞。
+只輸出符合格式的 JSON。"""
+
+EXPAND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "terms": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "term": {"type": "string", "description": "原封不動的搜尋詞"},
+                    "concepts": {
+                        "type": "array",
+                        "description": "拆出的概念；每個概念是一組不同語言／寫法的同義詞",
+                        "items": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "required": ["term", "concepts"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "required": ["terms"],
+    "additionalProperties": False,
+}
+EXPAND_CACHE_MAX = 500  # 記住多少個搜尋詞的展開結果（重啟會清空）
+
 _META_TAG_RE =re.compile(r"<meta\b[^>]*>", re.I)
 _ATTR_RE = re.compile(r'(property|name|content)\s*=\s*"([^"]*)"|(property|name|content)\s*=\s*\'([^\']*)\'', re.I)
 
@@ -138,6 +179,15 @@ class ContextMessage:
     author: str
     text: str
     is_target: bool = False  # 是否就是貼 IG 連結的那則
+
+
+def build_chat_prompt(author: str, text: str, history: list[ContextMessage] | None = None) -> str:
+    """組出聊天送給 LLM 的內容：頻道最近的對話（可省略）＋標記機器人的那則。純函式，方便測試。"""
+    target = f"{author}：{text[:CHAT_INPUT_MAX]}" if author else text[:CHAT_INPUT_MAX]
+    if not history:
+        return target
+    lines = "\n".join(f"{c.author}：{c.text[:CHAT_HISTORY_LINE_MAX]}" for c in history)
+    return f"【頻道最近的對話】（由舊到新）\n{lines}\n\n【標記你的訊息】\n{target}"
 
 
 def find_social_urls(text: str) -> list[str]:
@@ -213,6 +263,20 @@ class LLMService:
         # 一定要設逾時：沒設的話 Google 不回應就會永遠卡住（單位：毫秒）
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self._model = model
+        self._expand_cache: dict[str, list[list[str]]] = {}
+
+    async def expand_search_terms(self, terms: list[str]) -> dict[str, list[list[str]]]:
+        """搜尋詞 → 概念與多語寫法，例如 {"大阪拉麵": [["大阪","Osaka"], ["拉麵","ラーメン","ramen"]]}。
+        問過的詞會記住，不重複花額度。失敗時回傳已知的部分；每日額度用完丟 QuotaExceeded。"""
+        missing = [t for t in terms if t not in self._expand_cache]
+        if missing:
+            raw = await self._ask_json("搜尋詞：\n" + "\n".join(missing), EXPAND_PROMPT, EXPAND_SCHEMA)
+            if raw:
+                found = clean_expansion(raw, missing)
+                if len(self._expand_cache) + len(found) > EXPAND_CACHE_MAX:
+                    self._expand_cache.clear()
+                self._expand_cache.update(found)
+        return {t: self._expand_cache[t] for t in terms if t in self._expand_cache}
 
     async def fetch_preview(self, url: str) -> dict[str, str]:
         """抓 IG / Threads 貼文的 og 摘要（帳號、內文）。私人帳號或被擋時回傳空 dict。"""
@@ -243,15 +307,16 @@ class LLMService:
             content += "\n\n【其他線索】\n" + "\n".join(f"- {h}" for h in hints)
         return (await self._ask(content, SUGGEST_PROMPT, SUGGEST_SCHEMA))[:MAX_SUGGESTIONS]
 
-    async def chat(self, text: str, author: str = "") -> str | None:
-        """聊天：回一句話（最多 CHAT_MAX_CHARS 字）。失敗回 None；每日額度用完丟 QuotaExceeded。"""
+    async def chat(self, text: str, author: str = "",
+                   history: list[ContextMessage] | None = None) -> str | None:
+        """聊天：回一句話（最多 CHAT_MAX_CHARS 字）。history 是頻道最近的對話（由舊到新）。
+        失敗回 None；每日額度用完丟 QuotaExceeded。"""
         config = types.GenerateContentConfig(
             system_instruction=CHAT_PROMPT,
             temperature=0.8,
             max_output_tokens=400,
         )
-        content = f"{author}：{text[:CHAT_INPUT_MAX]}" if author else text[:CHAT_INPUT_MAX]
-        response = await self._generate(content, config)
+        response = await self._generate(build_chat_prompt(author, text, history), config)
         if response is None:
             return None
         try:
@@ -262,6 +327,11 @@ class LLMService:
 
     async def _ask(self, content: str, system: str = SYSTEM_PROMPT,
                    schema: dict = OUTPUT_SCHEMA) -> list[PlaceQuery]:
+        raw = await self._ask_json(content, system, schema)
+        return parse_llm_output(json.dumps(raw)) if raw else []
+
+    async def _ask_json(self, content: str, system: str, schema: dict) -> dict | None:
+        """要求 Gemini 依 schema 回傳固定格式的 JSON。失敗回 None；每日額度用完丟 QuotaExceeded。"""
         config = types.GenerateContentConfig(
             system_instruction=system,
             response_mime_type="application/json",
@@ -270,12 +340,13 @@ class LLMService:
         )
         response = await self._generate(content, config)
         if response is None:
-            return []
+            return None
         try:
-            return parse_llm_output(response.text or "")
-        except (json.JSONDecodeError, AttributeError):
+            data = json.loads(response.text or "")
+        except (json.JSONDecodeError, AttributeError, ValueError):
             log.warning("Gemini 回傳格式錯誤")
-            return []
+            return None
+        return data if isinstance(data, dict) else None
 
     async def _generate(self, content: str, config: types.GenerateContentConfig):
         """呼叫 Gemini，處理重試。失敗回 None；每日額度用完丟 QuotaExceeded。"""

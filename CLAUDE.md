@@ -9,7 +9,8 @@
    - **Google Maps 連結**（`maps.app.goo.gl`、`google.com/maps`）：展開短網址 → 呼叫 Google Places API 取得正式名稱、地址、`place_id`。**這條路不使用 AI。**
    - **IG / Threads 貼文連結**：抓貼文的 og 摘要，連同貼連結那則訊息與前後對話（前後各 5 則、30 分鐘內）交給 LLM，判斷貼文介紹的是哪個地點，輸出「店名＋城市」，再拿去 Places API（Text Search）查正式資料。即時訊息會先等 60 秒，讓成員補充說明。
    - **沒有連結的純文字**：不處理，不送 LLM。
-   - **例外：聊天**：成員標記機器人時（`cogs/chat.py`），把那句話送 LLM 回一句話（字數上限 `CHAT_MAX_CHARS`、每人冷卻）。不會記錄地點。
+   - **例外：搜尋**：`/list`、`/random` 的搜尋字送 LLM 展開成多語寫法（固定 JSON 格式，結果有快取）；且／或 由 `services/search.py` 程式處理，不交給 AI。
+   - **例外：聊天**：成員標記機器人時（`cogs/chat.py`），把那句話連同同頻道最近 8 則訊息（30 分鐘內）送 LLM 回一句話（字數上限 `CHAT_MAX_CHARS`、每人冷卻）。不會記錄地點。
    - **原則：AI 只負責理解文字，名稱和地址一律以 Places API 回傳的資料為準，不採用 AI 產生的地址。**
    - 查不到或有多個候選結果時，在 Discord 回覆讓使用者確認，不要自己猜。
 3. 寫入儲存（暫定 Google Sheets），以 `place_id` 去重。
@@ -24,12 +25,13 @@ config.py           # 集中讀取 .env
 models.py           # 資料結構，例如 Place(name, address, place_id, url, author, message_id)
 cogs/               # 只負責 Discord 互動：收訊息 → 呼叫 service → 回覆
   places.py         #   監聽頻道、偵測連結、!scan
-  query.py          #   /list <地區>、/random 等查詢指令
+  query.py          #   /list <搜尋>、/random 等查詢指令
   admin.py          #   重新載入 cog、狀態檢查（限管理員）
 services/           # 外部服務邏輯，不 import discord，要能單獨測試
   maps.py           #   展開短網址、Places API
   llm.py            #   從文字抽店名＋城市
   storage.py        #   寫入／查詢／去重
+  search.py         #   搜尋語法（且／或）與多語比對
 tests/              # 測 services
 deploy/places-bot.service   # systemd 設定
 ```
@@ -54,6 +56,7 @@ deploy/places-bot.service   # systemd 設定
 - 不要把 Token 或 Key 印到 log。
 - Places API Key 在 GCP 限制為只能呼叫 Places API，並限制來源 IP。
 - Google Sheets 服務帳號只共享那一份試算表。
+- Sheets 認證由 `GOOGLE_AUTH` 決定：本機 `file`（讀 `Key/` 下的金鑰檔）；VM 上 `vm`（用 VM 綁定的服務帳號，存取範圍只開 spreadsheets，不放金鑰檔、不給 IAM 角色）。
 - 開發用與正式用機器人分開，各自一組 Token。
 
 ## 部署（預計）
@@ -71,4 +74,5 @@ BOT_CHANNEL_ID=
 GOOGLE_MAPS_API_KEY=
 LLM_API_KEY=
 SHEET_ID=
+GOOGLE_AUTH=file   # 選填：file（本機金鑰檔，預設）或 vm（GCP VM 綁定的服務帳號）
 ```

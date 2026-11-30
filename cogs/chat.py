@@ -4,21 +4,25 @@
 - 每人有冷卻時間，避免洗版或吃光 Gemini 免費額度。
 - 含地點連結的訊息交給 places cog 處理，這裡不回。
 - 不在「想去的地點」頻道發言：在那裡被標記時，改到機器人頻道回覆並附原訊息連結。
+- 會帶上同頻道最近幾則訊息（含機器人自己的回覆）當背景，讓 AI 接得上話題。
 """
 from __future__ import annotations
 
 import logging
 import re
+from datetime import timedelta
 
 import discord
 from discord.ext import commands
 
-from services.llm import QuotaExceeded, find_social_urls
+from services.llm import ContextMessage, QuotaExceeded, find_social_urls
 from services.maps import find_maps_urls
 
 log = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 10  # 同一個人兩次聊天至少間隔幾秒
+HISTORY_COUNT = 8  # 帶幾則頻道最近的訊息當背景
+HISTORY_MINUTES = 30  # 只帶這麼多分鐘內的訊息
 
 
 def strip_mentions(text: str, user_id: int) -> str:
@@ -30,6 +34,28 @@ class Chat(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._cooldown = commands.CooldownMapping.from_cooldown(1, COOLDOWN_SECONDS, commands.BucketType.user)
+
+    async def _history(self, message: discord.Message) -> list[ContextMessage]:
+        """同頻道、HISTORY_MINUTES 分鐘內、最近 HISTORY_COUNT 則訊息（由舊到新）。
+        包含機器人自己的回覆（標成「漢堡」），略過其他機器人與空訊息。"""
+        me = self.bot.user
+        since = message.created_at - timedelta(minutes=HISTORY_MINUTES)
+        out: list[ContextMessage] = []
+        try:
+            async for m in message.channel.history(limit=HISTORY_COUNT, before=message, after=since,
+                                                    oldest_first=False):
+                if m.author.bot and m.author != me:
+                    continue
+                text = m.clean_content.strip()
+                if not text:
+                    continue
+                name = "漢堡" if m.author == me else m.author.display_name
+                out.append(ContextMessage(name, text))
+        except discord.HTTPException:
+            log.info("讀不到頻道歷史，只用這一句聊天")
+            return []
+        out.reverse()
+        return out
 
     def _in_places_channel(self, message: discord.Message) -> bool:
         cfg = self.bot.config
@@ -71,12 +97,13 @@ class Chat(commands.Cog):
         # 「正在輸入…」只顯示在會回覆的頻道
         typing_in = (self.bot.get_channel(self.bot.config.bot_channel_id) if self._in_places_channel(message)
                      else message.channel)
+        history = await self._history(message)
         try:
             if typing_in is None:
-                reply = await self.bot.llm.chat(text, message.author.display_name)
+                reply = await self.bot.llm.chat(text, message.author.display_name, history)
             else:
                 async with typing_in.typing():
-                    reply = await self.bot.llm.chat(text, message.author.display_name)
+                    reply = await self.bot.llm.chat(text, message.author.display_name, history)
         except QuotaExceeded:
             reply = "今天的 AI 額度用完了，明天再陪你聊 🙏"
         await self._reply(message, reply or "我現在有點忙，等一下再試試 😵")

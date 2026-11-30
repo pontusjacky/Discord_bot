@@ -19,7 +19,7 @@ from dotenv import load_dotenv  # noqa: E402
 load_dotenv()
 
 from models import Place  # noqa: E402
-from services.storage import COLUMNS, SheetsStorage  # noqa: E402
+from services.storage import COLUMNS, SheetsStorage, default_credentials  # noqa: E402
 
 TEST_ID = "TEST_PLACE_ID_DELETE_ME"
 
@@ -27,20 +27,30 @@ TEST_ID = "TEST_PLACE_ID_DELETE_ME"
 async def main() -> int:
     sheet_id = os.getenv("SHEET_ID", "").strip()
     key_file = os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "Key/service_account.json")
+    use_vm = os.getenv("GOOGLE_AUTH", "file").strip().lower() in {"vm", "cloud", "adc", "雲端"}
 
     print("1. 檢查設定")
     if not sheet_id:
         print("   ❌ .env 沒填 SHEET_ID")
         return 1
-    if not Path(key_file).exists():
-        print(f"   ❌ 找不到金鑰檔 {key_file}，請放到專案根目錄")
-        return 1
-    email = json.loads(Path(key_file).read_text(encoding="utf-8")).get("client_email", "?")
-    print(f"   ✅ 服務帳號：{email}")
+    if use_vm:
+        try:
+            creds = default_credentials()
+        except RuntimeError as e:
+            print(f"   ❌ {e}")
+            return 1
+        email = getattr(creds, "service_account_email", "?")
+        print(f"   ✅ 認證：VM 綁定的服務帳號 {email}")
+    else:
+        if not Path(key_file).exists():
+            print(f"   ❌ 找不到金鑰檔 {key_file}，請放到 Key/ 資料夾")
+            return 1
+        email = json.loads(Path(key_file).read_text(encoding="utf-8")).get("client_email", "?")
+        print(f"   ✅ 認證：金鑰檔，服務帳號 {email}")
 
     print("2. 連線試算表")
     try:
-        storage = SheetsStorage(key_file, sheet_id)
+        storage = SheetsStorage(None if use_vm else key_file, sheet_id)
         await storage.exists("x")  # 觸發讀取與建立標題列
     except Exception as e:  # noqa: BLE001
         name = type(e).__name__
@@ -51,6 +61,8 @@ async def main() -> int:
             print("   → SHEET_ID 錯誤，或試算表沒有共用給服務帳號")
         elif "has not been used" in str(e) or "disabled" in str(e):
             print("   → 到 GCP 啟用 Google Sheets API")
+        elif use_vm and ("scope" in str(e).lower() or "insufficient" in str(e).lower()):
+            print("   → VM 的存取範圍（scopes）沒有包含 Sheets，見 README「部署」的設定步驟")
         return 1
     print(f"   ✅ 已連線，標題列：{', '.join(COLUMNS)}")
 

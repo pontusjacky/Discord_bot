@@ -76,3 +76,10 @@ def test_strip_mentions():
     assert strip_mentions("<@123> 你好", 123) == "你好"
     assert strip_mentions("<@!123>你好<@123>", 123) == "你好"
     assert strip_mentions("<@999> 你好", 123) == "<@999> 你好"
+
+
+def test_build_chat_prompt():
+    from services.llm import ContextMessage, build_chat_prompt
+    assert build_chat_prompt("小明", "你好") == "小明：你好"
+    out = build_chat_prompt("小明", "我叫什麼？", [ContextMessage("小明", "我叫小明"), ContextMessage("漢堡", "嗨小明！")])
+    assert out.index("我叫小明") < out.index("嗨小明！") < out.index("【標記你的訊息】") < out.index("小明：我叫什麼？")

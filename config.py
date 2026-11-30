@@ -29,6 +29,20 @@ def _optional(name: str) -> str | None:
     return os.getenv(name, "").strip() or None
 
 
+# Google Sheets 的認證方式
+AUTH_FILE = "file"  # 本機：讀服務帳號金鑰檔（GOOGLE_SERVICE_ACCOUNT_FILE）
+AUTH_VM = "vm"      # 雲端：用 GCP VM 綁定的服務帳號（Application Default Credentials），不需要金鑰檔
+_AUTH_ALIASES = {"file": AUTH_FILE, "local": AUTH_FILE, "本機": AUTH_FILE,
+                 "vm": AUTH_VM, "cloud": AUTH_VM, "adc": AUTH_VM, "雲端": AUTH_VM}
+
+
+def _auth_mode() -> str:
+    raw = os.getenv("GOOGLE_AUTH", AUTH_FILE).strip().lower() or AUTH_FILE
+    if raw not in _AUTH_ALIASES:
+        raise RuntimeError(f"GOOGLE_AUTH 只能是 file（本機金鑰檔）或 vm（VM 綁定的服務帳號），目前是：{raw}")
+    return _AUTH_ALIASES[raw]
+
+
 @dataclass(frozen=True)
 class Config:
     discord_token: str
@@ -38,6 +52,7 @@ class Config:
     llm_api_key: str | None          # 選填：沒填就停用文字抽取
     sheet_id: str | None             # 選填：沒填就改存記憶體（重啟會消失）
     service_account_file: str
+    google_auth: str                 # AUTH_FILE 或 AUTH_VM
     llm_model: str
     places_language: str
 
@@ -54,6 +69,7 @@ def load_config() -> Config:
         llm_api_key=_optional("LLM_API_KEY"),
         sheet_id=_optional("SHEET_ID"),
         service_account_file=_project_path(os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "Key/service_account.json")),
+        google_auth=_auth_mode(),
         llm_model=os.getenv("LLM_MODEL", "gemini-3.1-flash-lite"),
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
     )

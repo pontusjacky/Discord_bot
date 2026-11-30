@@ -221,8 +221,9 @@ class Places(commands.Cog):
         window = timedelta(minutes=CONTEXT_MINUTES)
         before, after = [], []
         try:
+            # 有給 after 時 discord.py 預設由舊到新，要明確指定由新到舊，才會拿到「最接近」的幾則
             async for m in message.channel.history(limit=CONTEXT_COUNT, before=message,
-                                                   after=message.created_at - window):
+                                                   after=message.created_at - window, oldest_first=False):
                 if not m.author.bot and m.content:
                     before.append(to_ctx(m))
             async for m in message.channel.history(limit=CONTEXT_COUNT, after=message,

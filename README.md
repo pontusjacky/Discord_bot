@@ -113,8 +113,8 @@ BOT_CHANNEL_ID=機器人頻道 ID
 | `!scan [數量]` | 所有人 | 從最舊的開始，處理 N 則**還沒處理過的地點連結**（Maps / IG / Threads；預設 10，上限 50）。沒有連結的訊息不算數，已有 ✅ / ❓ 的會跳過。完成後列出每則結果，並告訴你還剩幾則 |
 | `!fix [數量]`（或 `!處理`） | 所有人 | 處理有 ❓ 的訊息：AI 列出可能的地點（附理由；清單型貼文最多 10 個），大家在下拉選單**勾選一個或多個**；都不對可按「✏️ 自己輸入」打店名。預設一次 5 則，上限 10 |
 | `/help`（或 `!help`、`!說明`） | 所有人 | 列出所有功能與指令。`/help` 在任何頻道都能用，只有自己看得到 |
-| `@漢堡 <一句話>` | 所有人 | 跟機器人聊天，AI 簡短回覆（最多 150 字，每人每 10 秒一次）。在「想去的地點」頻道標記時，會改到機器人頻道回覆 |
-| `/list [搜尋]` | 所有人 | 列出已記錄的地點，可用地區或關鍵字篩選，例如 `/list 大阪`、`/list 拉麵`。用空白分隔多個詞時要全部符合，例如 `/list 大阪 拉麵` |
+| `@漢堡 <一句話>` | 所有人 | 跟機器人聊天，AI 會參考頻道最近 8 則訊息（30 分鐘內），簡短回覆（最多 150 字，每人每 10 秒一次）。在「想去的地點」頻道標記時，會改到機器人頻道回覆 |
+| `/list [搜尋]` | 所有人 | 列出已記錄的地點，可用地區或關鍵字篩選。AI 會把搜尋字展開成其他語言寫法（大阪＝Osaka、拉麵＝ラーメン），結果下方會顯示實際怎麼搜。**且**：空白、`&`、`AND`、`且`（`/list 大阪 拉麵`）；**或**：`\|`、`\|\|`、`OR`、`或`（`/list 大阪 \| 京都`）。「且」優先於「或」，不支援括號 |
 | `/random [搜尋]` | 所有人 | 隨機抽一個地點，也可限定地區或關鍵字 |
 | `!status` | 管理員 | 運作狀態、已記錄筆數、各功能是否啟用 |
 | `!reload <cog>` | 管理員 | 重新載入模組，例如 `!reload places` |
@@ -187,6 +187,28 @@ sudo systemctl enable --now places-bot
 | 狀態 | `systemctl status places-bot` |
 
 VM 設定：區域選 us-west1 / us-central1 / us-east1，標準永久磁碟 ≤ 30GB，不要開 HTTP/HTTPS 防火牆。
+
+### Google Sheets 改用 VM 綁定的服務帳號（不放金鑰檔）
+
+在 VM 上不需要把 `service_account.json` 複製過去，直接把服務帳號「綁」在 VM 上，比較安全：金鑰不會外流，也不用定期換。
+
+1. **啟用 Google Sheets API**：在 VM 所在的 GCP 專案啟用（本機用的若是同一個專案，應該已經啟用）。
+2. **把服務帳號綁到 VM，並開放 Sheets 存取範圍**。這一步要先把 VM 停機：
+   ```bash
+   gcloud compute instances stop <VM名稱> --zone <區域>
+   gcloud compute instances set-service-account <VM名稱> --zone <區域> \
+     --service-account <服務帳號email> \
+     --scopes https://www.googleapis.com/auth/spreadsheets
+   gcloud compute instances start <VM名稱> --zone <區域>
+   ```
+   - 可以沿用本機那個服務帳號，試算表就不用重新共用。
+   - **不要**用 VM 預設的 Compute Engine 服務帳號（權限太大），也不用給服務帳號任何 IAM 角色：能不能寫入只看試算表有沒有共用給它。
+   - 預設的存取範圍**不包含** Sheets，沒加 `--scopes` 會出現權限不足的錯誤。
+3. **試算表共用**給這個服務帳號 email（編輯者）。
+4. **VM 上的 `.env`** 設 `GOOGLE_AUTH=vm`，`GOOGLE_SERVICE_ACCOUNT_FILE` 可以拿掉。
+5. 測試：`.venv/bin/python scripts/test_sheet.py`，第一步會顯示 VM 綁定的服務帳號 email。
+
+本機開發維持 `GOOGLE_AUTH=file`（或不寫，預設就是 file），照舊讀 `Key/service_account.json`。
 
 ---
 

@@ -10,7 +10,7 @@ import discord
 from discord.ext import commands
 
 import cogs
-from config import Config, load_config
+from config import AUTH_VM, Config, load_config
 from services.llm import LLMService
 from services.maps import MapsService
 from services.storage import MemoryStorage, SheetsStorage, Storage
@@ -26,13 +26,18 @@ class PlacesBot(commands.Bot):
         self.config = config
         self.maps = MapsService(config.google_maps_api_key, config.places_language) if config.google_maps_api_key else None
         self.llm = LLMService(config.llm_api_key, config.llm_model) if config.llm_api_key else None
-        if config.sheet_id:
+        if config.sheet_id and config.google_auth == AUTH_VM:
+            log.info("Google Sheets 認證：VM 綁定的服務帳號（GOOGLE_AUTH=vm）")
+            self.storage: Storage = SheetsStorage(None, config.sheet_id)
+        elif config.sheet_id:
             if not Path(config.service_account_file).exists():
                 raise RuntimeError(
                     f"找不到服務帳號金鑰檔：{config.service_account_file}\n"
-                    "請放到 Key/service_account.json，或在 .env 修改 GOOGLE_SERVICE_ACCOUNT_FILE"
+                    "請放到 Key/service_account.json，或在 .env 修改 GOOGLE_SERVICE_ACCOUNT_FILE；"
+                    "在 GCP VM 上可改用 GOOGLE_AUTH=vm"
                 )
-            self.storage: Storage = SheetsStorage(config.service_account_file, config.sheet_id)
+            log.info("Google Sheets 認證：金鑰檔（GOOGLE_AUTH=file）")
+            self.storage = SheetsStorage(config.service_account_file, config.sheet_id)
         else:
             self.storage = MemoryStorage()
         if not self.maps:

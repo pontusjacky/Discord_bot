@@ -28,14 +28,16 @@ def build_help_embed(bot) -> discord.Embed:
     e.add_field(
         name="🔎 查詢",
         value=(
-            "`/list [搜尋]` 列出地點，可用地區或關鍵字，例如 `/list 大阪`、`/list 拉麵`；用空白分隔多個詞會要求全部符合，例如 `/list 大阪 拉麵`\n"
+            "`/list [搜尋]` 列出地點，可用地區或關鍵字，AI 會自動加上其他語言寫法（大阪＝Osaka、拉麵＝ラーメン）\n"
+            "　• **且**（都要符合）：空白、`&`、`AND`、`且`，例如 `/list 大阪 拉麵`\n"
+            "　• **或**（符合一個就好）：`|`、`||`、`OR`、`或`，例如 `/list 大阪 | 京都`\n"
             "`/random [搜尋]` 隨機抽一個，例如 `/random 甜點`"
         ),
         inline=False,
     )
     e.add_field(
         name="💬 聊天",
-        value="標記我＋一句話，例如 `@漢堡 你好`，我會用 AI 簡短回覆（最多 150 字，每人每 10 秒一次）",
+        value="標記我＋一句話，例如 `@漢堡 你好`，我會參考頻道最近的對話，用 AI 簡短回覆（最多 150 字，每人每 10 秒一次）",
         inline=False,
     )
     e.add_field(
