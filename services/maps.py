@@ -17,10 +17,13 @@ log = logging.getLogger(__name__)
 
 PLACES_BASE = "https://places.googleapis.com/v1"
 # 一定要設 field mask，只拿必要欄位，避免落入較貴的計價等級
-DETAILS_FIELD_MASK = "id,displayName,formattedAddress,googleMapsUri,primaryTypeDisplayName"
+# primaryType / types 用來分類（美食、景點…），和 displayName 同屬一般等級，不會變貴
+DETAILS_FIELD_MASK = "id,displayName,formattedAddress,googleMapsUri,primaryTypeDisplayName,primaryType,types"
 SEARCH_FIELD_MASK = (
-    "places.id,places.displayName,places.formattedAddress,places.googleMapsUri,places.primaryTypeDisplayName"
+    "places.id,places.displayName,places.formattedAddress,places.googleMapsUri,places.primaryTypeDisplayName,"
+    "places.primaryType,places.types"
 )
+TYPES_ONLY_FIELD_MASK = "id,types"  # 補舊資料分類用：只拿 types，Place Details 最便宜的等級
 
 MAPS_URL_RE = re.compile(
     r"https?://(?:maps\.app\.goo\.gl/[\w-]+|goo\.gl/maps/[\w-]+|"
@@ -128,10 +131,25 @@ class MapsService:
                 return None
             return _to_candidate(await resp.json())
 
+    async def get_types(self, place_id: str) -> list[str] | None:
+        """只查類型（補舊資料的分類用）。查不到回傳 None。"""
+        http = await self._http()
+        async with http.get(f"{PLACES_BASE}/places/{place_id}", headers=self._headers(TYPES_ONLY_FIELD_MASK)) as resp:
+            if resp.status != 200:
+                log.warning("查類型失敗 status=%s", resp.status)
+                return None
+            return list((await resp.json()).get("types") or [])
+
     async def text_search(
-        self, query: str, lat: float | None = None, lng: float | None = None, max_results: int = 5
+        self, query: str, lat: float | None = None, lng: float | None = None, max_results: int = 5,
+        price_levels: list[str] | None = None,
     ) -> list[PlaceCandidate]:
+        """price_levels：只找某些價位，例如 ["PRICE_LEVEL_INEXPENSIVE"]。
+        這只是「篩選條件」，沒有把價格加進 field mask，所以計費等級不變（計費看 field mask）。
+        注意：Google 沒有價位資料的店會被濾掉。"""
         body: dict = {"textQuery": query, "languageCode": self._language, "pageSize": max_results}
+        if price_levels:
+            body["priceLevels"] = price_levels
         if lat is not None and lng is not None:
             body["locationBias"] = {"circle": {"center": {"latitude": lat, "longitude": lng}, "radius": 500.0}}
         http = await self._http()
@@ -161,6 +179,18 @@ class MapsService:
         return []
 
 
+BUDGET_PRICE_LEVELS = {  # 聊天推薦用的預算 → Google 價位篩選
+    "便宜": ["PRICE_LEVEL_INEXPENSIVE"],
+    "中等": ["PRICE_LEVEL_MODERATE"],
+    "高價": ["PRICE_LEVEL_EXPENSIVE", "PRICE_LEVEL_VERY_EXPENSIVE"],
+}
+
+
+def short_maps_url(url: str) -> str:
+    """Google 地圖連結去掉 &g_mp=… 追蹤參數（只留 ?cid= 也能開），訊息才不會太長。"""
+    return url.split("&g_mp=", 1)[0]
+
+
 def _to_candidate(p: dict) -> PlaceCandidate | None:
     pid = p.get("id")
     if not pid:
@@ -171,4 +201,6 @@ def _to_candidate(p: dict) -> PlaceCandidate | None:
         place_id=pid,
         url=p.get("googleMapsUri") or f"https://www.google.com/maps/place/?q=place_id:{pid}",
         category=(p.get("primaryTypeDisplayName") or {}).get("text", ""),
+        primary_type=p.get("primaryType", ""),
+        types=list(p.get("types") or []),
     )

@@ -39,3 +39,28 @@ def test_context_text_with_attachments_and_emoji():
     assert context_text("https://x.com/a", tags=["[影片]"]) == "[影片]"
     assert context_text("笑死 <:kekw:123456789>") == "笑死 :kekw:"
     assert context_text("<a:dance:42>好") == ":dance:好"
+
+
+def test_linkify():
+    from cogs.chat import linkify
+    links = {"一蘭": "https://maps.google.com/?cid=1&g_mp=xxx", "一蘭 道頓堀店": "https://maps.google.com/?cid=2",
+             "沒提到的店": "https://maps.google.com/?cid=3"}
+    out = linkify("・一蘭 道頓堀店：濃厚豚骨\n・一蘭：也不錯", links)
+    assert out == ("・[一蘭 道頓堀店](<https://maps.google.com/?cid=2>)：濃厚豚骨\n"
+                   "・[一蘭](<https://maps.google.com/?cid=1>)：也不錯")
+    assert linkify("沒有店名", links) == "沒有店名"
+
+
+def test_history_strips_bot_links():
+    assert context_text("・[一蘭](<https://maps.google.com/?cid=1>)：好吃") == "・一蘭：好吃"
+
+
+def test_keep_found_places_drops_made_up_shops():
+    from cogs.chat import fallback_list, keep_found_places
+    found = {"名代きし麵 住よし": "Google 標示便宜價位的麵店", "一蘭 道頓堀店": "拉麵店"}
+    reply = "幫你找了幾間：\n・世界的山將 本店：很有名\n・名代きし麵 住よし：月台上的平價麵\n・一蘭：濃厚豚骨"
+    out, kept, removed = keep_found_places(reply, found)
+    assert out == "幫你找了幾間：\n・名代きし麵 住よし：月台上的平價麵\n・一蘭：濃厚豚骨"
+    assert (kept, removed) == (2, 1)
+    assert keep_found_places("拉麵當然好吃！", found) == ("拉麵當然好吃！", 0, 0)
+    assert fallback_list(found).splitlines()[1] == "・名代きし麵 住よし：Google 標示便宜價位的麵店"

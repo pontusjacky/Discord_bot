@@ -14,6 +14,7 @@ import re
 import unicodedata
 
 from models import Place
+from services.categories import categorize_text
 
 AND_WORDS = {"&", "&&", "and", "且", "和"}
 OR_WORDS = {"|", "||", "or", "或"}
@@ -79,7 +80,12 @@ def clean_expansion(raw: dict, terms: list[str], max_concepts: int = 4, max_vari
 
 
 def _haystack(p: Place) -> str:
-    return normalize(f"{p.address} {p.name} {p.keywords}")
+    return normalize(f"{p.address} {p.name} {p.keywords} {place_category(p)}")
+
+
+def place_category(p: Place) -> str:
+    """地點的分類；還沒補分類的舊資料，用關鍵字與店名當場判斷。"""
+    return p.category or categorize_text(f"{p.keywords} {p.name}")
 
 
 def _term_matches(hay: str, term: str, expansion: Expansion) -> bool:

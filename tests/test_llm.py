@@ -172,11 +172,11 @@ async def test_chat_runs_tools_then_answers():
     seen = []
 
     class Tools:
-        async def search_saved_places(self, query):
+        async def search_saved_places(self, query, category=""):
             seen.append(("saved", query))
             return "一蘭｜大阪｜拉麵"
 
-        async def search_google_maps(self, query):
+        async def search_google_maps(self, query, budget=""):
             seen.append(("maps", query))
             return ""
 
@@ -197,12 +197,20 @@ async def test_run_chat_tool_handles_bad_input():
     from services.llm import run_chat_tool
 
     class Tools:
-        async def search_saved_places(self, query):
+        async def search_saved_places(self, query, category=""):
             raise RuntimeError("boom")
 
-        async def search_google_maps(self, query):
+        async def search_google_maps(self, query, budget=""):
             return "ok"
 
     assert await run_chat_tool(Tools(), "search_saved_places", {"query": "x"}) == "查詢失敗。"
     assert await run_chat_tool(Tools(), "nope", {"query": "x"}) == "沒有 nope 這個工具。"
     assert await run_chat_tool(Tools(), "search_google_maps", {}) == "沒有給查詢內容。"
+
+
+def test_wants_recommendation():
+    from services.llm import wants_recommendation
+    for t in ["神戶三宮美食", "太少了 幫我多推薦", "我需要窮人吃得起的", "附近有什麼好吃的", "推薦印度料理"]:
+        assert wants_recommendation(t), t
+    for t in ["你好", "拉麵好吃嗎", "我喜歡熱騰騰的肉汁", "為什麼天空是藍的"]:
+        assert not wants_recommendation(t), t

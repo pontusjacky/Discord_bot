@@ -47,8 +47,9 @@ CHAT_PRIMARY_TIMEOUT_MS = 15_000  # 聊天模型幾毫秒沒回就換備用模�
 CHAT_MAX_OUTPUT_TOKENS = 2048  # 含「思考」的 token；實際回覆長度由 CHAT_MAX_CHARS 控制
 
 CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
-CHAT_RECOMMEND_MAX_CHARS = 300  # 有查資料推薦店家時的字數上限
-CHAT_RECOMMEND_MAX = 3  # 推薦店家最多幾間
+CHAT_RECOMMEND_MAX_CHARS = 400  # 有查資料推薦店家時的字數上限（不含程式加上的連結）
+CHAT_RECOMMEND_DEFAULT = 3  # 推薦店家平常幾間
+CHAT_RECOMMEND_MAX = 5  # 對方要「多推薦」時最多幾間
 CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
 CHAT_HISTORY_LINE_MAX = 200  # 頻道歷史每則最多帶幾個字
 CHAT_HISTORY_COUNT = 20  # 聊天時帶幾則頻道最近的「有用」訊息當背景
@@ -66,10 +67,13 @@ CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的聊天夥伴�
 - 推薦店家：對方請你推薦店家、餐廳、景點，或問某個地區有什麼好吃好玩時，一定要先呼叫工具查，再根據結果推薦：
   先用 search_saved_places 查大家存過的地點（優先推薦，因為是群組自己想去的），不夠再用 search_google_maps。
   推薦的店名一定要來自工具結果，不要憑記憶推薦具體店名。
-  最多推薦 {CHAT_RECOMMEND_MAX} 間、全部不超過 {CHAT_RECOMMEND_MAX_CHARS} 字：每間一行，用「・店名：一句話理由」，不寫完整地址；
-  理由只能用工具結果裡的類型、關鍵字、地區，不要加結果裡沒有的特色。
-  工具沒有評分和價格：不要編分數或價錢，可以依店的類型講一般情況（例如「丼飯連鎖店通常比較便宜」），
-  想知道評價就請對方點 Google 地圖看。
+  店名要照工具結果「原樣」寫（不要翻譯、縮寫或改寫），系統會自動把店名變成 Google 地圖連結；你不用自己寫網址。
+  平常推薦 {CHAT_RECOMMEND_DEFAULT} 間；對方說「多一點」「再推薦」時最多 {CHAT_RECOMMEND_MAX} 間，而且不要重複前面推薦過的。
+  格式：每間一行「・店名：理由」，不寫地址，全部不超過 {CHAT_RECOMMEND_MAX_CHARS} 字。
+  理由要像朋友推薦一樣用一句自然的話（不要只是把類型、關鍵字列出來），可以結合對方的需求（預算、一個人、聚餐），
+  也可以用一般常識講這類店的特色（例如「拉麵通常一千日圓有找」「印度料理適合多人分著吃」）。
+  但不要編具體的評分、價錢、招牌菜、排隊狀況；想看評價請對方點連結。
+- 對方提到預算時，查 Google 地圖要加 budget；後面「再推薦」也要沿用同一個預算，不要突然推高價的店。
 - 你在聊天裡不能記錄或修改地點，不要說「我幫你記下來」。想記錄的話，請對方把連結貼到「想去的地點」頻道。
   只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
 
@@ -303,9 +307,9 @@ def strip_speaker_tags(text: str, me: str = "漢堡") -> str:
 class ChatTools(Protocol):
     """聊天時給 AI 查資料用的工具（由 cogs/chat.py 實作，因為要用到試算表與 Google 地圖）。"""
 
-    async def search_saved_places(self, query: str) -> str: ...
+    async def search_saved_places(self, query: str, category: str = "") -> str: ...
 
-    async def search_google_maps(self, query: str) -> str: ...
+    async def search_google_maps(self, query: str, budget: str = "") -> str: ...
 
 
 CHAT_TOOL_ROUNDS = 2  # 聊天時最多幾輪工具呼叫（查完再查）
@@ -321,19 +325,30 @@ CHAT_TOOL_DECLARATIONS = [
             "properties": {"query": {
                 "type": "string",
                 "description": "地區或類型，空白代表「且」、| 代表「或」。地址可能是中文、日文或英文，"
-                               "所以地名請多寫幾種，例如「三宮 | 神戶 | Kobe」、「大阪 | Osaka 拉麵」。",
+                               "所以地名請多寫幾種，例如「三宮 | 神戶 | Kobe」。",
+            }, "category": {
+                "type": "string",
+                "enum": ["美食", "景點", "購物", "住宿", "其他"],
+                "description": "只找某一類（選填）。美食包含餐廳、咖啡廳、甜點。",
             }},
             "required": ["query"],
         },
     ),
     types.FunctionDeclaration(
         name="search_google_maps",
-        description="在 Google 地圖找真實存在的店家或景點，回傳店名、地址、類型（沒有評分和價格）。",
+        description="在 Google 地圖找真實存在的店家或景點，回傳店名、地址、類型（沒有評分和價格）。"
+                    "可以用 budget 只找某個價位的店。",
         parameters_json_schema={
             "type": "object",
             "properties": {"query": {
                 "type": "string",
-                "description": "要包含地區和類型，例如「神戶三宮 便宜 午餐」「台北中山 拉麵」。",
+                "description": "要包含地區和類型，例如「神戶三宮 午餐」「台北中山 拉麵」。",
+            }, "budget": {
+                "type": "string",
+                "enum": ["便宜", "中等", "高價"],
+                "description": "只找這個價位的店（選填）。對方提到便宜、窮、學生、省錢、平價就用「便宜」；"
+                               "高級、慶祝、約會就用「高價」。前面的對話提過預算的話，後面也要沿用。"
+                               "Google 沒有價位資料的店會被濾掉，所以結果太少時可以不加 budget 再查一次。",
             }},
             "required": ["query"],
         },
@@ -346,17 +361,32 @@ async def run_chat_tool(tools: ChatTools, name: str, args: dict) -> str:
     query = str(args.get("query") or "").strip()
     if not query:
         return "沒有給查詢內容。"
-    func = {"search_saved_places": tools.search_saved_places,
-            "search_google_maps": tools.search_google_maps}.get(name)
-    if func is None:
+    if name not in ("search_saved_places", "search_google_maps"):
         return f"沒有 {name} 這個工具。"
+    category = str(args.get("category") or "").strip()
+    budget = str(args.get("budget") or "").strip()
     try:
-        result = await func(query)
+        if name == "search_saved_places":
+            result = await tools.search_saved_places(query, category)
+        else:
+            result = await tools.search_google_maps(query, budget)
     except Exception:  # noqa: BLE001
         log.exception("聊天工具 %s 執行失敗", name)
         return "查詢失敗。"
-    log.info("聊天工具 %s(%s)", name, query)
+    extra = "".join(f"，{k}={v}" for k, v in (("分類", category), ("預算", budget)) if v)
+    log.info("聊天工具 %s(%s%s)", name, query, extra)
     return result[:CHAT_TOOL_RESULT_MAX]
+
+
+# 這些字出現時，代表對方在要推薦 → 強制先查資料（試算表、Google 地圖）
+_RECOMMEND_WORDS = ("推薦", "推一下", "多推", "再推", "介紹", "吃什麼", "吃啥", "好吃的", "哪裡吃", "去哪", "哪裡玩",
+                    "好玩的", "哪間", "哪家", "附近", "吃得起", "便宜的", "平價", "預算", "還有嗎", "還有哪",
+                    "其他的", "更多", "多一點", "太少", "美食", "餐廳", "景點")
+
+
+def wants_recommendation(text: str) -> bool:
+    """對方是不是在要推薦店家／景點。純函式，方便測試。"""
+    return any(w in (text or "") for w in _RECOMMEND_WORDS)
 
 
 def clip_reply(text: str, limit: int = CHAT_MAX_CHARS) -> str:
@@ -426,9 +456,10 @@ class LLMService:
         return (await self._ask(content, SUGGEST_PROMPT, SUGGEST_SCHEMA))[:MAX_SUGGESTIONS]
 
     async def chat(self, text: str, author: str = "", history: list[ContextMessage] | None = None,
-                   tools: ChatTools | None = None) -> str | None:
+                   tools: ChatTools | None = None, force_search: bool = False) -> str | None:
         """聊天：回一句話（最多 CHAT_MAX_CHARS 字）。history 是頻道最近的對話（由舊到新）。
         tools：給 AI 查資料用（試算表、Google 地圖）。AI 覺得需要時會呼叫，結果再交回給它回答（最多 CHAT_TOOL_ROUNDS 輪）。
+        force_search：第一輪強制呼叫工具（對方在要推薦時用，避免 AI 憑記憶亂推）。
         失敗回 None；所有模型的每日額度都用完時丟 QuotaExceeded。"""
         # 3.x 的模型會先「思考」，思考的 token 也算在 max_output_tokens 裡，所以上限要放寬；
         # 實際回覆長度由提示詞和 clip_reply 控制
@@ -444,11 +475,16 @@ class LLMService:
         ]
         used_tools = False
         for round_no in range(CHAT_TOOL_ROUNDS + 1):
-            if tools and round_no == CHAT_TOOL_ROUNDS:
+            round_config = config
+            if tools and round_no == 0 and force_search:
+                # 對方在要推薦：第一輪一定要查，不准憑記憶推薦
+                round_config = config.model_copy(update={"tool_config": types.ToolConfig(
+                    function_calling_config=types.FunctionCallingConfig(mode="ANY"))})
+            elif tools and round_no == CHAT_TOOL_ROUNDS:
                 # 查夠了：最後一輪禁止再呼叫工具，一定要回答
-                config = config.model_copy(update={"tool_config": types.ToolConfig(
+                round_config = config.model_copy(update={"tool_config": types.ToolConfig(
                     function_calling_config=types.FunctionCallingConfig(mode="NONE"))})
-            response = await self._chat_generate(contents, config)
+            response = await self._chat_generate(contents, round_config)
             if response is None:
                 return None
             calls = list(response.function_calls or []) if tools else []

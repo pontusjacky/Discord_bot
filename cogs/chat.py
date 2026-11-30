@@ -21,8 +21,10 @@ import discord
 from discord.ext import commands
 
 from services.links import LinkPreviewer, find_urls
-from services.llm import CHAT_HISTORY_COUNT, CHAT_HISTORY_MINUTES, ContextMessage, QuotaExceeded
-from services.maps import find_maps_urls
+from services.llm import (CHAT_HISTORY_COUNT, CHAT_HISTORY_MINUTES, ContextMessage, QuotaExceeded,
+                          wants_recommendation)
+from services.maps import BUDGET_PRICE_LEVELS, find_maps_urls, short_maps_url
+from services.search import place_category
 from services.storage import filter_by_area
 
 MAX_MAPS_LINKS = 2  # 聊天時一則訊息最多查幾個 Maps 連結（每個都要呼叫 Places API）
@@ -96,6 +98,7 @@ def context_text(text: str, prefix: str = "!", tags: list[str] = ()) -> str:
     text = tidy(text)
     if text.startswith(prefix):
         return ""
+    text = _MD_LINK_RE.sub(r"\1", text)  # [店名](<網址>) → 店名（機器人推薦時加的連結）
     words = _URL_RE.sub("[連結]", text) if _URL_RE.sub("", text).strip() else ""
     return " ".join(x for x in [words, *tags] if x)
 
@@ -103,32 +106,96 @@ def context_text(text: str, prefix: str = "!", tags: list[str] = ()) -> str:
 class ChatToolbox:
     """聊天時給 AI 查資料用（實作 services.llm.ChatTools）。每次聊天建立一個，用來限制 Google 地圖查詢次數。"""
 
-    MAX_SAVED = 8  # 試算表最多回傳幾筆
-    MAX_MAPS_RESULTS = 5
+    MAX_SAVED = 10  # 試算表最多回傳幾筆
+    MAX_MAPS_RESULTS = 10  # 一次查詢就是一次計費，多拿幾筆讓「再推薦」有得選（不會變貴）
     MAX_MAPS_CALLS = 2  # 每次聊天最多查幾次 Google 地圖（每次都是一次 Places API 計費）
 
     def __init__(self, bot):
         self.bot = bot
         self.maps_calls = 0
+        self.links: dict[str, str] = {}  # 查到的店名 → Google 地圖連結（回覆後幫店名加連結）
+        self.found: dict[str, str] = {}  # 查到的店名 → 簡短說明（依查詢順序；AI 沒回好時，程式自己列出來）
 
-    async def search_saved_places(self, query: str) -> str:
+    async def search_saved_places(self, query: str, category: str = "") -> str:
         places = filter_by_area(await self.bot.storage.all(), query)
+        if category:
+            places = [p for p in places if place_category(p) == category]
         if not places:
-            return f"試算表裡沒有符合「{query}」的地點。"
-        lines = [f"{p.name}｜{p.address}｜{p.keywords or '無關鍵字'}｜{p.author} 存的" for p in places[:self.MAX_SAVED]]
+            return f"試算表裡沒有符合「{query}」{f'（{category}）' if category else ''}的地點。"
+        shown = places[:self.MAX_SAVED]
+        self.links.update({p.name: p.url for p in shown if p.url})
+        for p in shown:
+            self.found.setdefault(p.name, f"大家存過的{(p.keywords or place_category(p)).split('、')[0]}")
+        lines = [f"{p.name}｜{place_category(p)}｜{p.address}｜{p.keywords or '無關鍵字'}｜{p.author} 存的"
+                 for p in shown]
         more = f"\n（共 {len(places)} 筆，只列前 {self.MAX_SAVED} 筆）" if len(places) > self.MAX_SAVED else ""
         return "\n".join(lines) + more
 
-    async def search_google_maps(self, query: str) -> str:
+    async def search_google_maps(self, query: str, budget: str = "") -> str:
         if not self.bot.maps:
             return "沒有設定 Google 地圖，無法查詢。"
         if self.maps_calls >= self.MAX_MAPS_CALLS:
             return "這次已經查太多次 Google 地圖了，請用目前的結果回答。"
         self.maps_calls += 1
-        results = await self.bot.maps.text_search(query, max_results=self.MAX_MAPS_RESULTS)
+        levels = BUDGET_PRICE_LEVELS.get(budget)
+        results = await self.bot.maps.text_search(query, max_results=self.MAX_MAPS_RESULTS, price_levels=levels)
         if not results:
-            return f"Google 地圖找不到「{query}」。"
-        return "\n".join(f"{c.name}｜{c.address}｜{c.category or '未分類'}" for c in results)
+            hint = "（價位篩選會濾掉 Google 沒有價位資料的店，可以不加 budget 再查一次）" if levels else ""
+            return f"Google 地圖找不到「{query}」{f'（{budget}）' if levels else ''}。{hint}"
+        self.links.update({c.name: c.url for c in results if c.url})
+        for c in results:
+            self.found.setdefault(c.name, (f"Google 標示{budget}價位的" if levels else "") + (c.category or "店家"))
+        head = f"（以下都是 Google 標示為「{budget}」價位的店）\n" if levels else ""
+        return head + "\n".join(f"{c.name}｜{c.address}｜{c.category or '未分類'}" for c in results)
+
+
+def _bullet_name(line: str) -> str | None:
+    """「・店名：理由」→ 店名；不是推薦行就回傳 None。"""
+    s = line.strip()
+    if not s.startswith(("・", "•", "*", "-")):
+        return None
+    return re.split(r"[：:]", s.lstrip("・•*- ").strip(), maxsplit=1)[0].strip() or None
+
+
+def keep_found_places(reply: str, found: dict[str, str] | set[str]) -> tuple[str, int, int]:
+    """刪掉推薦了「查詢結果裡沒有的店」的行（AI 憑記憶亂推的）。回傳 (回覆, 保留的推薦數, 刪掉的推薦數)。
+    店名允許些微差異：互相包含就算同一間（例如「一蘭」與「一蘭 道頓堀店」）。純函式，方便測試。"""
+    kept_lines, kept, removed = [], 0, 0
+    for line in reply.splitlines():
+        name = _bullet_name(line)
+        if name is not None:
+            if any(name in f or f in name for f in found):
+                kept += 1
+            else:
+                removed += 1
+                continue
+        kept_lines.append(line)
+    return "\n".join(kept_lines).strip(), kept, removed
+
+
+def fallback_list(found: dict[str, str], n: int = 3) -> str:
+    """AI 沒回好時，程式直接用查詢結果列出前 n 間。"""
+    lines = [f"・{name}：{desc}" for name, desc in list(found.items())[:n]]
+    return "我查到這幾間，給你參考：\n" + "\n".join(lines)
+
+
+def linkify(reply: str, links: dict[str, str]) -> str:
+    """把回覆裡的店名換成 Google 地圖連結 [店名](<網址>)。每個店名只換第一次出現的地方；
+    網址用 <> 包起來，Discord 才不會展開一堆地圖預覽卡片。長的店名先換，避免短店名是長店名的一部分。"""
+    done: list[tuple[int, int]] = []  # 已經換過的範圍，避免在連結裡面再換
+    out = reply
+    for name in sorted(links, key=len, reverse=True):
+        start = out.find(name)
+        while start != -1 and any(s <= start < e for s, e in done):
+            start = out.find(name, start + 1)
+        if start == -1:
+            continue
+        link = f"[{name}](<{short_maps_url(links[name])}>)"
+        out = out[:start] + link + out[start + len(name):]
+        shift = len(link) - len(name)
+        done = [(s + shift if s > start else s, e + shift if s > start else e) for s, e in done]
+        done.append((start, start + len(link)))
+    return out
 
 
 class Chat(commands.Cog):
@@ -313,7 +380,19 @@ class Chat(commands.Cog):
                       anchor: discord.Message) -> str | None:
         text = " ".join(x for x in [await self._with_link_previews(words), *tags] if x)
         history = await self._history(anchor)
-        return await self.bot.llm.chat(text, message.author.display_name, history, ChatToolbox(self.bot))
+        toolbox = ChatToolbox(self.bot)
+        reply = await self.bot.llm.chat(text, message.author.display_name, history, toolbox,
+                                        force_search=wants_recommendation(words))
+        if toolbox.found:
+            # 有查資料：只留查詢結果裡真的有的店；AI 沒回、或推薦的全是編的，就由程式列出查到的店
+            kept = 0
+            if reply:
+                reply, kept, removed = keep_found_places(reply, toolbox.found)
+                if removed:
+                    log.info("聊天：刪掉 %d 個查詢結果裡沒有的推薦", removed)
+            if not reply or (kept == 0 and wants_recommendation(words)):
+                reply = fallback_list(toolbox.found)
+        return linkify(reply, toolbox.links) if reply else reply
 
 
 async def setup(bot) -> None:

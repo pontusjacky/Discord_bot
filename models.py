@@ -4,6 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from services.categories import categorize
+
 
 @dataclass
 class PlaceCandidate:
@@ -13,7 +15,9 @@ class PlaceCandidate:
     address: str
     place_id: str
     url: str
-    category: str = ""  # Google 的主要類型，例如「拉麵店」
+    category: str = ""  # Google 的主要類型名稱，例如「拉麵店」
+    primary_type: str = ""  # Google 的主要類型代碼，例如 "ramen_restaurant"（分類用）
+    types: list[str] = field(default_factory=list)  # Google 的所有類型代碼（分類用）
 
 
 @dataclass
@@ -32,6 +36,7 @@ class Place:
     source_url: str = ""    # 當初貼的連結
     message_link: str = ""  # Discord 原訊息連結
     keywords: str = ""      # 關鍵字，以「、」分隔（Google 類型＋貼文特色）
+    category: str = ""      # 分類：美食／咖啡甜點／景點／購物／住宿／其他（見 services/categories.py）
 
     @classmethod
     def from_candidate(cls, c: PlaceCandidate, author: str, message_id: int,
@@ -40,7 +45,8 @@ class Place:
         return cls(name=c.name, address=c.address, place_id=c.place_id, url=c.url,
                    author=author, message_id=message_id, source_type=source_type_of(source_url),
                    source_url=source_url, message_link=message_link,
-                   keywords=join_keywords([c.category, *(extra_keywords or [])]))
+                   keywords=join_keywords([c.category, *(extra_keywords or [])]),
+                   category=categorize(c.primary_type, c.types, f"{c.category} {c.name}"))
 
 
 def join_keywords(words: list[str], limit: int = 8) -> str:
