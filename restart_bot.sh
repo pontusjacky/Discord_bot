@@ -29,15 +29,16 @@ step() { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 fail() { printf '\n\033[1;31m✖ %s\033[0m\n' "$*" >&2; exit 1; }
 
 step "檢查本機修改"
-# .env 等機密檔已在 .gitignore，不會出現在這裡；有其他修改代表有人在 VM 上直接改程式
-if [[ -n "$(as_owner git status --porcelain --untracked-files=no)" ]]; then
-    as_owner git status --short --untracked-files=no
+# .env 等機密檔已在 .gitignore，不會出現在這裡；有其他修改代表有人在 VM 上直接改程式。
+# 忽略檔案權限的變動（例如有人 chmod +x），那不算改程式
+if [[ -n "$(as_owner git -c core.fileMode=false status --porcelain --untracked-files=no)" ]]; then
+    as_owner git -c core.fileMode=false status --short --untracked-files=no
     fail "VM 上有未 commit 的修改，git pull 可能會衝突。請先處理（git stash 或 git checkout -- <檔案>）再執行。"
 fi
 
 step "拉最新程式（git pull）"
 OLD="$(as_owner git rev-parse HEAD)"
-as_owner git pull --ff-only || fail "git pull 失敗。若顯示分支分歧，請確認 VM 上沒有自己的 commit。"
+as_owner git -c core.fileMode=false pull --ff-only || fail "git pull 失敗。若顯示分支分歧，請確認 VM 上沒有自己的 commit。"
 NEW="$(as_owner git rev-parse HEAD)"
 
 if [[ "$OLD" == "$NEW" ]]; then
