@@ -63,7 +63,7 @@ deploy/places-bot.service   # systemd 設定
 
 - GCP Compute Engine **e2-micro**（免費額度）：區域 us-west1 / us-central1 / us-east1，標準永久磁碟 ≤30GB，不開 HTTP/HTTPS 防火牆。
 - 用 systemd 常駐（`Restart=always`），以非 root 使用者執行，`.env` 權限設為 600。
-- 更新：`git pull` → `sudo systemctl restart places-bot`；log：`journalctl -u places-bot -f`。
+- 更新：在 VM 上執行 `./restart_bot.sh`（git pull → 需要時裝套件 → 檢查語法 → 重啟）；log：`journalctl -u places-bot -f`。
 
 ## 環境變數（.env）
 

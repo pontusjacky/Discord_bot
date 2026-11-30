@@ -186,7 +186,8 @@ sudo systemctl enable --now places-bot
 
 | 動作 | 指令 |
 |---|---|
-| 更新 | `git pull && sudo systemctl restart places-bot` |
+| 更新 | `./restart_bot.sh`（git pull → 需要時裝套件 → 檢查語法 → 重啟 → 顯示 log；加 `-f` 會持續看 log） |
+| 更新（手動） | `git pull && sudo systemctl restart places-bot` |
 | 看 log | `journalctl -u places-bot -f` |
 | 狀態 | `systemctl status places-bot` |
 
