@@ -110,3 +110,34 @@ async def test_chat_falls_back_when_chat_model_rate_limited():
     calls.clear()
     await svc.chat("再一次")
     assert calls == ["lite"]  # 暫停期間直接用備用模型，不浪費一次呼叫
+
+
+@pytest.mark.asyncio
+async def test_generate_falls_back_to_backup_model():
+    from services.llm import LLMService, QuotaExceeded
+    svc = LLMService("fake-key", "lite", fallback_models=["lite", "backup"])
+    assert svc.fallback_models == ["backup"]  # 跟主模型一樣的會被去掉
+    calls = []
+
+    async def busy_then_ok(content, config, model, patient=True):
+        calls.append(model)
+        return None if model == "lite" else _Resp("ok")
+
+    svc._generate_one = busy_then_ok
+    assert (await svc._generate("hi", None)).text == "ok"
+    assert calls == ["lite", "backup"]
+
+    async def all_quota(content, config, model, patient=True):
+        raise QuotaExceeded(model)
+
+    svc._generate_one = all_quota
+    with pytest.raises(QuotaExceeded):
+        await svc._generate("hi", None)
+
+    async def quota_then_busy(content, config, model, patient=True):
+        if model == "lite":
+            raise QuotaExceeded(model)
+        return None
+
+    svc._generate_one = quota_then_busy
+    assert await svc._generate("hi", None) is None  # 不是全部額度用完：回 None（顯示「很忙」）

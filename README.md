@@ -144,6 +144,8 @@ BOT_CHANNEL_ID=機器人頻道 ID
 預設模型是 `gemini-3.1-flash-lite`。Google 停用舊模型時，在 `.env` 加 `LLM_MODEL=新名稱` 即可，不用改程式。
 
 聊天想用比較聰明的模型，可以另外設 `CHAT_MODEL`（例如 `gemini-3.5-flash`），找地點和搜尋仍用 `LLM_MODEL`。聊天模型 15 秒沒回、額度用完或出錯時，會自動改用 `LLM_MODEL` 回答，並暫停聊天模型一段時間（出錯 5 分鐘、太頻繁 1 分鐘、每日額度用完 1 小時）。`!status` 和 `/help` 會顯示聊天目前實際用的模型。
+
+Gemini 尖峰時段常回 503（忙碌）。`LLM_MODEL` 重試後仍失敗、逾時或每日額度用完時，會依序改用 `LLM_FALLBACK_MODELS`（逗號分隔，預設 `gemini-3.5-flash-lite`）。找地點、`!scan`、搜尋、聊天都適用。全部模型都失敗時，聊天會回「Google 的 AI 現在很忙」。
 Gemini 有免費額度，這個機器人的用量通常不會超過。
 
 ### Google Sheets → `SHEET_ID`

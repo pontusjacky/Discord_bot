@@ -55,6 +55,7 @@ class Config:
     google_auth: str                 # AUTH_FILE 或 AUTH_VM
     llm_model: str                   # 找地點、搜尋用
     chat_model: str                  # 聊天用（額度用完會自動退回 llm_model）
+    llm_fallback_models: tuple[str, ...]  # llm_model 忙碌／額度用完時依序改用
     places_language: str
 
     def __repr__(self) -> str:  # 避免不小心把 Token / Key 印到 log
@@ -74,5 +75,6 @@ def load_config() -> Config:
         google_auth=_auth_mode(),
         llm_model=llm_model,
         chat_model=os.getenv("CHAT_MODEL", "").strip() or llm_model,  # 沒設就跟 LLM_MODEL 一樣
+        llm_fallback_models=tuple(m.strip() for m in os.getenv("LLM_FALLBACK_MODELS", "gemini-3.5-flash-lite").split(",") if m.strip()),
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
     )

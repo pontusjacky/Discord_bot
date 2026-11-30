@@ -282,11 +282,14 @@ def clip_reply(text: str, limit: int = CHAT_MAX_CHARS) -> str:
 class LLMService:
     """使用 Google Gemini。"""
 
-    def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite", chat_model: str | None = None):
-        """model：找地點、搜尋用（要穩、省額度）。chat_model：聊天用（可以用比較強的），沒給就跟 model 一樣。"""
+    def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite", chat_model: str | None = None,
+                 fallback_models: list[str] | tuple[str, ...] = ()):
+        """model：找地點、搜尋用（要穩、省額度）。chat_model：聊天用（可以用比較強的），沒給就跟 model 一樣。
+        fallback_models：model 忙碌、逾時、出錯或每日額度用完時，依序改用的備用模型。"""
         # 一定要設逾時：沒設的話 Google 不回應就會永遠卡住（單位：毫秒）
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self._model = model
+        self._fallbacks = [m for m in dict.fromkeys(fallback_models) if m and m != model]
         self._chat_model = chat_model or model
         self._chat_blocked_until = 0.0  # 聊天模型暫停使用到這個時間（time.monotonic）
         self._expand_cache: dict[str, list[list[str]]] = {}
@@ -399,11 +402,38 @@ class LLMService:
         self._chat_blocked_until = time.monotonic() + seconds
         log.warning("聊天模型 %s 暫停 %d 秒（%s），改用 %s", self._chat_model, seconds, reason, self._model)
 
+    @property
+    def fallback_models(self) -> list[str]:
+        return list(self._fallbacks)
+
     async def _generate(self, content: str, config: types.GenerateContentConfig,
                         model: str | None = None, patient: bool = True):
-        """呼叫 Gemini，處理重試。失敗回 None；每日額度用完丟 QuotaExceeded。
+        """呼叫 Gemini。沒指定 model 時：先用主模型（含重試），失敗或每日額度用完就依序改用備用模型。
+        全部失敗回 None；全部都是每日額度用完才丟 QuotaExceeded。
+        指定 model 或 patient=False 時只呼叫那一個模型（見 _generate_one）。"""
+        if model is not None or not patient:
+            return await self._generate_one(content, config, model or self._model, patient)
+        quota_error: QuotaExceeded | None = None
+        all_quota = True
+        for m in [self._model, *self._fallbacks]:
+            try:
+                response = await self._generate_one(content, config, m, patient=True)
+            except QuotaExceeded as e:
+                quota_error = e
+                continue
+            all_quota = False
+            if response is not None:
+                if m != self._model:
+                    log.info("主模型 %s 沒回應，改用備用模型 %s 成功", self._model, m)
+                return response
+        if all_quota and quota_error:
+            raise quota_error
+        return None
+
+    async def _generate_one(self, content: str, config: types.GenerateContentConfig,
+                            model: str, patient: bool = True):
+        """呼叫指定的 Gemini 模型，處理重試。失敗回 None；每日額度用完丟 QuotaExceeded。
         patient=False：不重試、不等待，遇到 429 直接丟 RateLimited（給聊天換備用模型用）。"""
-        model = model or self._model
         for attempt in range(1, RETRIES + 2):
             try:
                 return await self._client.aio.models.generate_content(

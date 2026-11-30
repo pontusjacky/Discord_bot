@@ -34,8 +34,8 @@ _CHAT_TYPES = {discord.MessageType.default, discord.MessageType.reply, discord.M
 MSG_EMPTY = "叫我嗎？想聊天就在標記後面打字，想看功能可以打 /help 🍔"
 MSG_NO_AI = "還沒設定 AI（LLM_API_KEY），暫時不能聊天。"
 MSG_QUOTA = "今天的 AI 額度用完了，明天再陪你聊 🙏"
-MSG_BUSY = "我現在有點忙，等一下再試試 😵"
-SYSTEM_REPLIES = {MSG_EMPTY, MSG_NO_AI, MSG_QUOTA, MSG_BUSY}
+MSG_BUSY = "Google 的 AI 現在很忙，等一下再試試 😵"
+SYSTEM_REPLIES = {MSG_EMPTY, MSG_NO_AI, MSG_QUOTA, MSG_BUSY, "我現在有點忙，等一下再試試 😵"}
 
 
 def strip_mentions(text: str, user_id: int) -> str:
