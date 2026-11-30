@@ -1,3 +1,4 @@
+import pytest
 import json
 
 from services.llm import ContextMessage, build_prompt, find_social_urls, parse_llm_output, parse_og_meta
@@ -83,3 +84,29 @@ def test_build_chat_prompt():
     assert build_chat_prompt("小明", "你好") == "小明：你好"
     out = build_chat_prompt("小明", "我叫什麼？", [ContextMessage("小明", "我叫小明"), ContextMessage("漢堡", "嗨小明！")])
     assert out.index("我叫小明") < out.index("嗨小明！") < out.index("【標記你的訊息】") < out.index("小明：我叫什麼？")
+
+
+class _Resp:
+    def __init__(self, text):
+        self.text = text
+
+
+@pytest.mark.asyncio
+async def test_chat_falls_back_when_chat_model_rate_limited():
+    from services.llm import LLMService, RateLimited
+    svc = LLMService("fake-key", "lite", "smart")
+    calls = []
+
+    async def fake_generate(content, config, model=None, patient=True):
+        calls.append(model or "lite")
+        if model == "smart":
+            raise RateLimited("smart", daily=True)
+        return _Resp("備用模型的回答")
+
+    svc._generate = fake_generate
+    assert await svc.chat("你好") == "備用模型的回答"
+    assert calls == ["smart", "lite"]
+    assert svc.chat_model_in_use == "lite"  # 每日額度用完：暫停聊天模型
+    calls.clear()
+    await svc.chat("再一次")
+    assert calls == ["lite"]  # 暫停期間直接用備用模型，不浪費一次呼叫

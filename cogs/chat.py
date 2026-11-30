@@ -5,6 +5,7 @@
 - 含地點連結的訊息交給 places cog 處理，這裡不回。
 - 不在「想去的地點」頻道發言：在那裡被標記時，改到機器人頻道回覆並附原訊息連結。
 - 會帶上同頻道最近幾則訊息（含機器人自己的回覆）當背景，讓 AI 接得上話題。
+- 只標記沒打字時，把同一人 2 分鐘內的上一則訊息當成問題（先打字、再補 @漢堡 也可以）。
 """
 from __future__ import annotations
 
@@ -15,14 +16,26 @@ from datetime import timedelta
 import discord
 from discord.ext import commands
 
-from services.llm import ContextMessage, QuotaExceeded, find_social_urls
+from services.llm import CHAT_HISTORY_COUNT, CHAT_HISTORY_MINUTES, ContextMessage, QuotaExceeded, find_social_urls
 from services.maps import find_maps_urls
 
 log = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 10  # 同一個人兩次聊天至少間隔幾秒
-HISTORY_COUNT = 8  # 帶幾則頻道最近的訊息當背景
-HISTORY_MINUTES = 30  # 只帶這麼多分鐘內的訊息
+HISTORY_COUNT = CHAT_HISTORY_COUNT  # 帶幾則有用的訊息當背景（在 services/llm.py 設定，提示詞會跟著變）
+HISTORY_MINUTES = CHAT_HISTORY_MINUTES  # 只帶這麼多分鐘內的訊息
+PREVIOUS_SECONDS = 120  # 只標記沒打字時，把同一人這麼多秒內的上一則當成問題
+HISTORY_SCAN = 40  # 最多往前翻幾則來湊滿 HISTORY_COUNT 則有用的訊息
+
+_URL_RE = re.compile(r"https?://\S+")
+_CHAT_TYPES = {discord.MessageType.default, discord.MessageType.reply, discord.MessageType.chat_input_command}
+
+# 固定的系統回覆：不是真正的對話，不放進聊天背景
+MSG_EMPTY = "叫我嗎？想聊天就在標記後面打字，想看功能可以打 /help 🍔"
+MSG_NO_AI = "還沒設定 AI（LLM_API_KEY），暫時不能聊天。"
+MSG_QUOTA = "今天的 AI 額度用完了，明天再陪你聊 🙏"
+MSG_BUSY = "我現在有點忙，等一下再試試 😵"
+SYSTEM_REPLIES = {MSG_EMPTY, MSG_NO_AI, MSG_QUOTA, MSG_BUSY}
 
 
 def strip_mentions(text: str, user_id: int) -> str:
@@ -30,32 +43,103 @@ def strip_mentions(text: str, user_id: int) -> str:
     return re.sub(rf"<@!?{user_id}>", "", text).strip()
 
 
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(<?https?://[^)\s]+>?\)")
+
+
+def command_result_text(content: str, embed_title: str | None = None, embed_desc: str | None = None) -> str:
+    """把 /random、/list 的結果整理成給 AI 看的精簡文字：
+    markdown 連結只留店名、拿掉粗體和「-#」小字說明；清單只留標題＋店名。"""
+    lines = [ln for ln in (content or "").splitlines() if not ln.lstrip().startswith("-#")]
+    parts = [_MD_LINK_RE.sub(r"\1", "\n".join(lines)).replace("**", "").strip()]
+    if embed_title or embed_desc:
+        names = _MD_LINK_RE.findall(embed_desc or "")
+        parts.append(f"{embed_title or ''}：{'、'.join(names)}" if names else (embed_title or ""))
+    return _URL_RE.sub("[連結]", " ".join(p for p in parts if p)).strip()
+
+
+def context_text(text: str, prefix: str = "!") -> str:
+    """聊天背景用的文字：指令回傳空字串；網址換成「[連結]」；只有連結的訊息回傳空字串。"""
+    text = (text or "").strip()
+    if not text or text.startswith(prefix):
+        return ""
+    if not _URL_RE.sub("", text).strip():
+        return ""
+    return _URL_RE.sub("[連結]", text)
+
+
 class Chat(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._cooldown = commands.CooldownMapping.from_cooldown(1, COOLDOWN_SECONDS, commands.BucketType.user)
 
+    def _is_chat_reply(self, m: discord.Message) -> bool:
+        """機器人自己的訊息是不是「聊天回覆」：回覆某則一般訊息、純文字、不是固定的系統回覆。
+        通知、!scan 摘要、選單、說明卡都不算。"""
+        if m.interaction_metadata or m.embeds or m.components or m.content in SYSTEM_REPLIES:
+            return False
+        ref = m.reference.resolved if m.reference else None
+        if not isinstance(ref, discord.Message):
+            return False
+        return not ref.content.startswith(self.bot.command_prefix)
+
+    def _useful_text(self, m: discord.Message) -> str:
+        """這則訊息能不能當聊天背景；能就回傳整理過的文字，不能回傳空字串。
+        - 成員的一般訊息：帶（! 指令、只有連結的不帶）
+        - 機器人的聊天回覆：帶
+        - 機器人回應 /random、/list 的結果：帶精簡版（店名＋地址），讓 AI 知道剛剛推薦了什麼
+        - 其他（通知、!scan 摘要、選單、固定的系統回覆、系統訊息）：不帶"""
+        me = self.bot.user
+        if m.type not in _CHAT_TYPES:
+            return ""  # 系統訊息：釘選、加入伺服器…
+        if not m.author.bot:
+            return context_text(m.clean_content, self.bot.command_prefix)
+        if m.author != me:
+            return ""
+        if m.interaction_metadata:  # 斜線指令的結果
+            embed = m.embeds[0] if m.embeds else None
+            text = command_result_text(m.content, embed.title if embed else None, embed.description if embed else None)
+            who = m.interaction_metadata.user.display_name
+            return f"（回應 {who} 的指令）{text}" if text else ""
+        if self._is_chat_reply(m):
+            return context_text(m.clean_content, self.bot.command_prefix)
+        return ""
+
     async def _history(self, message: discord.Message) -> list[ContextMessage]:
-        """同頻道、HISTORY_MINUTES 分鐘內、最近 HISTORY_COUNT 則訊息（由舊到新）。
-        包含機器人自己的回覆（標成「漢堡」），略過其他機器人與空訊息。"""
+        """同頻道、HISTORY_MINUTES 分鐘內、最近 HISTORY_COUNT 則「有用的」訊息（由舊到新），規則見 _useful_text。
+        機器人自己的訊息標成「漢堡」。"""
         me = self.bot.user
         since = message.created_at - timedelta(minutes=HISTORY_MINUTES)
         out: list[ContextMessage] = []
         try:
-            async for m in message.channel.history(limit=HISTORY_COUNT, before=message, after=since,
+            async for m in message.channel.history(limit=HISTORY_SCAN, before=message, after=since,
                                                     oldest_first=False):
-                if m.author.bot and m.author != me:
-                    continue
-                text = m.clean_content.strip()
+                text = self._useful_text(m)
                 if not text:
                     continue
                 name = "漢堡" if m.author == me else m.author.display_name
                 out.append(ContextMessage(name, text))
+                if len(out) >= HISTORY_COUNT:
+                    break
         except discord.HTTPException:
             log.info("讀不到頻道歷史，只用這一句聊天")
             return []
         out.reverse()
         return out
+
+    async def _previous_from_author(self, message: discord.Message) -> discord.Message | None:
+        """「先打字、再補一則 @漢堡」：找同一人 PREVIOUS_SECONDS 秒內的上一則訊息。
+        中間若有別人插話也沒關係，只看這個人自己的上一則；有地點連結的不算（交給 places cog）。"""
+        since = message.created_at - timedelta(seconds=PREVIOUS_SECONDS)
+        try:
+            async for m in message.channel.history(limit=10, before=message, after=since, oldest_first=False):
+                if m.author != message.author:
+                    continue
+                if find_maps_urls(m.content) or find_social_urls(m.content):
+                    return None  # 地點連結交給 places cog
+                return m if self._useful_text(m) else None  # 指令（!list…）不算問題
+        except discord.HTTPException:
+            pass
+        return None
 
     def _in_places_channel(self, message: discord.Message) -> bool:
         cfg = self.bot.config
@@ -85,11 +169,15 @@ class Chat(commands.Cog):
             return  # 地點連結交給 places cog
 
         text = strip_mentions(message.content, me.id)
+        anchor = message  # 問題所在的那則訊息；頻道歷史從它之前開始抓
         if not text:
-            await self._reply(message, "叫我嗎？想聊天就在標記後面打字，想看功能可以打 /help 🍔")
-            return
+            prev = await self._previous_from_author(message)
+            if prev is None:
+                await self._reply(message, MSG_EMPTY)
+                return
+            text, anchor = self._useful_text(prev), prev
         if not self.bot.llm:
-            await self._reply(message, "還沒設定 AI（LLM_API_KEY），暫時不能聊天。")
+            await self._reply(message, MSG_NO_AI)
             return
         if self._cooldown.update_rate_limit(message):
             return  # 冷卻中：不回，避免洗版
@@ -97,7 +185,7 @@ class Chat(commands.Cog):
         # 「正在輸入…」只顯示在會回覆的頻道
         typing_in = (self.bot.get_channel(self.bot.config.bot_channel_id) if self._in_places_channel(message)
                      else message.channel)
-        history = await self._history(message)
+        history = await self._history(anchor)
         try:
             if typing_in is None:
                 reply = await self.bot.llm.chat(text, message.author.display_name, history)
@@ -105,8 +193,8 @@ class Chat(commands.Cog):
                 async with typing_in.typing():
                     reply = await self.bot.llm.chat(text, message.author.display_name, history)
         except QuotaExceeded:
-            reply = "今天的 AI 額度用完了，明天再陪你聊 🙏"
-        await self._reply(message, reply or "我現在有點忙，等一下再試試 😵")
+            reply = MSG_QUOTA
+        await self._reply(message, reply or MSG_BUSY)
 
 
 async def setup(bot) -> None:

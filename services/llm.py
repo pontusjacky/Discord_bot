@@ -12,6 +12,7 @@ import html
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 import aiohttp
@@ -31,9 +32,24 @@ REQUEST_TIMEOUT_MS = 30_000  # 單次 Gemini 請求逾時
 class QuotaExceeded(Exception):
     """Gemini 每日額度用完：重試沒用，要等隔天或換模型 / 升級方案。"""
 
+
+class RateLimited(QuotaExceeded):
+    """（不等待模式）遇到 429：daily=True 是每日額度用完，False 是每分鐘太頻繁。"""
+
+    def __init__(self, model: str, daily: bool):
+        super().__init__(model)
+        self.daily = daily
+
+
+CHAT_FALLBACK_BLOCK = {"daily": 3600, "minute": 60, "error": 300}  # 聊天模型失敗後，幾秒內直接改用備用模型
+CHAT_PRIMARY_TIMEOUT_MS = 15_000  # 聊天模型幾毫秒沒回就換備用模型
+CHAT_MAX_OUTPUT_TOKENS = 2048  # 含「思考」的 token；實際回覆長度由 CHAT_MAX_CHARS 控制
+
 CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
 CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
 CHAT_HISTORY_LINE_MAX = 200  # 頻道歷史每則最多帶幾個字
+CHAT_HISTORY_COUNT = 8  # 聊天時帶幾則頻道最近的「有用」訊息當背景
+CHAT_HISTORY_MINUTES = 30  # 只帶這麼多分鐘內的訊息
 CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的地點機器人，平常負責記錄大家想去的店家和景點。
 現在有成員標記你聊天，請：
 - 你可以聊任何話題、回答一般知識問題（數學、科學、生活、閒聊等），用簡單易懂的方式說明，直接回答重點。
@@ -41,8 +57,15 @@ CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的地點機器�
 - 不用 Markdown 標題、表格或長列表；不要 @ 任何人。
 - 只有店家的地址、營業時間、價格這類資訊不要編造；不確定就說不確定。
 - 你無法在聊天中查詢或修改記錄。只有對方問到記錄或指令時，才提 /help、/list、/random；其他時候不要主動推薦指令。
-- 可能會附上【頻道最近的對話】當背景（由舊到新，「漢堡」是你自己之前說的話）。用它來理解話題和指代，
-  但只回覆最後【標記你的訊息】；不要逐則評論前面的對話。
+- 可能會附上【頻道最近的對話】當背景（由舊到新，「漢堡」是你自己之前說的話，「（回應某人的指令）」是你回應 /random、/list 的結果）。
+  用它來理解話題和指代，平常只回覆最後【標記你的訊息】，不要逐則評論前面的對話。
+
+關於你自己的記憶（被問到時照實回答，不要說得含糊或誇大）：
+- 你沒有長期記憶。每次被標記時，只會看到這個頻道 {CHAT_HISTORY_MINUTES} 分鐘內、最近 {CHAT_HISTORY_COUNT} 則有用的訊息，
+  每則最多 {CHAT_HISTORY_LINE_MAX} 字；更早的、其他頻道的你都看不到。
+- 有用的訊息包含：成員聊天、你的聊天回覆、你回應 /random、/list 的結果（只有店名）。
+  不包含：! 開頭的指令、只有連結的訊息、通知和系統訊息。
+- 被問到「你看到了哪些訊息」時，可以直接簡短列出【頻道最近的對話】裡的內容；沒有附上就說你目前沒看到之前的對話。
 """
 
 
@@ -259,11 +282,19 @@ def clip_reply(text: str, limit: int = CHAT_MAX_CHARS) -> str:
 class LLMService:
     """使用 Google Gemini。"""
 
-    def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite"):
+    def __init__(self, api_key: str, model: str = "gemini-3.1-flash-lite", chat_model: str | None = None):
+        """model：找地點、搜尋用（要穩、省額度）。chat_model：聊天用（可以用比較強的），沒給就跟 model 一樣。"""
         # 一定要設逾時：沒設的話 Google 不回應就會永遠卡住（單位：毫秒）
         self._client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS))
         self._model = model
+        self._chat_model = chat_model or model
+        self._chat_blocked_until = 0.0  # 聊天模型暫停使用到這個時間（time.monotonic）
         self._expand_cache: dict[str, list[list[str]]] = {}
+
+    @property
+    def chat_model_in_use(self) -> str:
+        """目前聊天實際會用的模型（聊天模型暫停時是備用模型）。"""
+        return self._chat_model if time.monotonic() >= self._chat_blocked_until else self._model
 
     async def expand_search_terms(self, terms: list[str]) -> dict[str, list[list[str]]]:
         """搜尋詞 → 概念與多語寫法，例如 {"大阪拉麵": [["大阪","Osaka"], ["拉麵","ラーメン","ramen"]]}。
@@ -310,13 +341,28 @@ class LLMService:
     async def chat(self, text: str, author: str = "",
                    history: list[ContextMessage] | None = None) -> str | None:
         """聊天：回一句話（最多 CHAT_MAX_CHARS 字）。history 是頻道最近的對話（由舊到新）。
-        失敗回 None；每日額度用完丟 QuotaExceeded。"""
+        先用聊天模型；它額度用完、太頻繁或出錯時，改用備用模型（找地點用的那個），並暫停聊天模型一段時間。
+        失敗回 None；備用模型的每日額度也用完時丟 QuotaExceeded。"""
+        # 3.x 的模型會先「思考」，思考的 token 也算在 max_output_tokens 裡，所以上限要放寬；
+        # 實際回覆長度由提示詞和 clip_reply 控制
         config = types.GenerateContentConfig(
             system_instruction=CHAT_PROMPT,
             temperature=0.8,
-            max_output_tokens=400,
+            max_output_tokens=CHAT_MAX_OUTPUT_TOKENS,
         )
-        response = await self._generate(build_chat_prompt(author, text, history), config)
+        content = build_chat_prompt(author, text, history)
+        response = None
+        if self._chat_model != self._model and time.monotonic() >= self._chat_blocked_until:
+            # 聊天要即時：比較短的逾時、不重試、429 不等待，失敗就直接換備用模型
+            fast = config.model_copy(update={"http_options": types.HttpOptions(timeout=CHAT_PRIMARY_TIMEOUT_MS)})
+            try:
+                response = await self._generate(content, fast, model=self._chat_model, patient=False)
+                if response is None:
+                    self._block_chat_model("error")
+            except RateLimited as e:
+                self._block_chat_model("daily" if e.daily else "minute")
+        if response is None:
+            response = await self._generate(content, config)
         if response is None:
             return None
         try:
@@ -348,22 +394,32 @@ class LLMService:
             return None
         return data if isinstance(data, dict) else None
 
-    async def _generate(self, content: str, config: types.GenerateContentConfig):
-        """呼叫 Gemini，處理重試。失敗回 None；每日額度用完丟 QuotaExceeded。"""
+    def _block_chat_model(self, reason: str) -> None:
+        seconds = CHAT_FALLBACK_BLOCK[reason]
+        self._chat_blocked_until = time.monotonic() + seconds
+        log.warning("聊天模型 %s 暫停 %d 秒（%s），改用 %s", self._chat_model, seconds, reason, self._model)
+
+    async def _generate(self, content: str, config: types.GenerateContentConfig,
+                        model: str | None = None, patient: bool = True):
+        """呼叫 Gemini，處理重試。失敗回 None；每日額度用完丟 QuotaExceeded。
+        patient=False：不重試、不等待，遇到 429 直接丟 RateLimited（給聊天換備用模型用）。"""
+        model = model or self._model
         for attempt in range(1, RETRIES + 2):
             try:
                 return await self._client.aio.models.generate_content(
-                    model=self._model, contents=content, config=config
+                    model=model, contents=content, config=config
                 )
             except errors.ServerError as e:  # 5xx（常見 503 忙碌）：等一下再試
-                if attempt > RETRIES:
-                    log.warning("Gemini 伺服器錯誤 code=%s，重試 %d 次仍失敗", e.code, RETRIES)
+                if attempt > RETRIES or not patient:
+                    log.warning("Gemini 伺服器錯誤 code=%s（模型 %s）", e.code, model)
                     return None
                 await asyncio.sleep(2 * attempt)
             except errors.ClientError as e:
+                if e.code == 429 and not patient:
+                    raise RateLimited(model, is_daily_quota(str(e.message))) from e
                 if e.code == 429 and is_daily_quota(str(e.message)):
-                    log.warning("Gemini 每日額度已用完（模型 %s）", self._model)
-                    raise QuotaExceeded(self._model) from e
+                    log.warning("Gemini 每日額度已用完（模型 %s）", model)
+                    raise QuotaExceeded(model) from e
                 if e.code == 429 and attempt <= RETRIES:  # 太頻繁（免費額度每分鐘有上限）：等一下再試
                     log.info("Gemini 429 太頻繁，%d 秒後重試", RATE_LIMIT_WAIT)
                     await asyncio.sleep(RATE_LIMIT_WAIT)
@@ -375,8 +431,8 @@ class LLMService:
                 log.warning("Gemini 呼叫失敗 code=%s", e.code)
                 return None
             except (asyncio.TimeoutError, TimeoutError) as e:  # 逾時當成暫時性錯誤重試
-                if attempt > RETRIES:
-                    log.warning("Gemini 逾時，重試 %d 次仍失敗", RETRIES)
+                if attempt > RETRIES or not patient:
+                    log.warning("Gemini 逾時（模型 %s）", model)
                     return None
                 log.info("Gemini 逾時（%s），重試", type(e).__name__)
         return None

@@ -25,7 +25,7 @@ class PlacesBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.config = config
         self.maps = MapsService(config.google_maps_api_key, config.places_language) if config.google_maps_api_key else None
-        self.llm = LLMService(config.llm_api_key, config.llm_model) if config.llm_api_key else None
+        self.llm = LLMService(config.llm_api_key, config.llm_model, config.chat_model) if config.llm_api_key else None
         if config.sheet_id and config.google_auth == AUTH_VM:
             log.info("Google Sheets 認證：VM 綁定的服務帳號（GOOGLE_AUTH=vm）")
             self.storage: Storage = SheetsStorage(None, config.sheet_id)

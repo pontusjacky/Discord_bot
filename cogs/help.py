@@ -61,6 +61,7 @@ def build_help_embed(bot) -> discord.Embed:
     status = [
         f"Places API {'✅' if bot.maps else '❌'}",
         f"AI {'✅ ' + cfg.llm_model if bot.llm else '❌'}",
+        f"聊天 {bot.llm.chat_model_in_use if bot.llm else '❌'}",
         f"儲存 {'Google Sheets' if cfg.sheet_id else '記憶體（暫存）'}",
     ]
     e.set_footer(text="目前狀態：" + "｜".join(status))

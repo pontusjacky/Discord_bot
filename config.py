@@ -53,7 +53,8 @@ class Config:
     sheet_id: str | None             # 選填：沒填就改存記憶體（重啟會消失）
     service_account_file: str
     google_auth: str                 # AUTH_FILE 或 AUTH_VM
-    llm_model: str
+    llm_model: str                   # 找地點、搜尋用
+    chat_model: str                  # 聊天用（額度用完會自動退回 llm_model）
     places_language: str
 
     def __repr__(self) -> str:  # 避免不小心把 Token / Key 印到 log
@@ -61,6 +62,7 @@ class Config:
 
 
 def load_config() -> Config:
+    llm_model = os.getenv("LLM_MODEL", "").strip() or "gemini-3.1-flash-lite"
     return Config(
         discord_token=_require("DISCORD_TOKEN"),
         channel_id=int(_require("CHANNEL_ID")),
@@ -70,6 +72,7 @@ def load_config() -> Config:
         sheet_id=_optional("SHEET_ID"),
         service_account_file=_project_path(os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", "Key/service_account.json")),
         google_auth=_auth_mode(),
-        llm_model=os.getenv("LLM_MODEL", "gemini-3.1-flash-lite"),
+        llm_model=llm_model,
+        chat_model=os.getenv("CHAT_MODEL", "").strip() or llm_model,  # 沒設就跟 LLM_MODEL 一樣
         places_language=os.getenv("PLACES_LANGUAGE", "zh-TW"),
     )
