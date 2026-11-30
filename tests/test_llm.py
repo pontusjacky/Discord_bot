@@ -227,7 +227,7 @@ def test_chat_system_appends_persona_after_rules():
     s = build_chat_system("被稱讚時先否認")
     assert s.startswith(CHAT_PROMPT)          # 功能規則在前、不被取代
     assert "被稱讚時先否認" in s
-    assert "不是那個人本人" in s              # 自動加上「承認是 AI」
+    assert "機器人分身" in s                  # 自動加上身分說明（分身，不是本人）
     assert s.rstrip().endswith("客服句。")      # 優先順序規則放最後
 
 
