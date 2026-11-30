@@ -23,3 +23,19 @@ def test_list_result_keeps_title_and_names():
             "• [Afuri](https://maps.google.com/?cid=2) — Tokyo｜Ramen")
     assert command_result_text("", "拉麵：共 2 筆", desc) == "拉麵：共 2 筆：一蘭、Afuri"
     assert command_result_text("沒有符合的地點。\n-# 🔍 (火星)") == "沒有符合的地點。"
+
+
+def test_attachment_tags():
+    from cogs.chat import attachment_tags
+    files = [("a.png", "image/png"), ("b.jpg", "image/jpeg"), ("c.mp4", "video/mp4"),
+             ("報告.pdf", "application/pdf"), ("x", None)]
+    assert attachment_tags(files, ["讚"]) == ["[圖片 ×2]", "[影片]", "[檔案：報告.pdf]", "[檔案：x]", "[貼圖：讚]"]
+    assert attachment_tags([]) == []
+
+
+def test_context_text_with_attachments_and_emoji():
+    assert context_text("", tags=["[圖片]"]) == "[圖片]"
+    assert context_text("看這個", tags=["[圖片]"]) == "看這個 [圖片]"
+    assert context_text("https://x.com/a", tags=["[影片]"]) == "[影片]"
+    assert context_text("笑死 <:kekw:123456789>") == "笑死 :kekw:"
+    assert context_text("<a:dance:42>好") == ":dance:好"

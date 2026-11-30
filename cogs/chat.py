@@ -6,6 +6,8 @@
 - 不在「想去的地點」頻道發言：在那裡被標記時，改到機器人頻道回覆並附原訊息連結。
 - 會帶上同頻道最近幾則訊息（含機器人自己的回覆）當背景，讓 AI 接得上話題。
 - 只標記沒打字時，把同一人 2 分鐘內的上一則訊息當成問題（先打字、再補 @漢堡 也可以）。
+- 圖片、影片、檔案、貼圖：AI 看不到內容，改成 [圖片]、[檔案：名稱] 等標記，讓它知道對方傳了東西。
+- 標記它的那則裡的一般連結：先抓網頁標題與摘要（services/links.py），改成 [連結：標題｜摘要]。
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ from datetime import timedelta
 import discord
 from discord.ext import commands
 
+from services.links import LinkPreviewer, find_urls
 from services.llm import CHAT_HISTORY_COUNT, CHAT_HISTORY_MINUTES, ContextMessage, QuotaExceeded, find_social_urls
 from services.maps import find_maps_urls
 
@@ -28,6 +31,7 @@ PREVIOUS_SECONDS = 120  # 只標記沒打字時，把同一人這麼多秒內的
 HISTORY_SCAN = HISTORY_COUNT * 3  # 最多往前翻幾則來湊滿 HISTORY_COUNT 則有用的訊息（指令、連結會被略過）
 
 _URL_RE = re.compile(r"https?://\S+")
+_EMOJI_RE = re.compile(r"<a?:(\w+):\d+>")  # 自訂表情 <:名稱:123> → :名稱:
 _CHAT_TYPES = {discord.MessageType.default, discord.MessageType.reply, discord.MessageType.chat_input_command}
 
 # 固定的系統回覆：不是真正的對話，不放進聊天背景
@@ -57,20 +61,70 @@ def command_result_text(content: str, embed_title: str | None = None, embed_desc
     return _URL_RE.sub("[連結]", " ".join(p for p in parts if p)).strip()
 
 
-def context_text(text: str, prefix: str = "!") -> str:
-    """聊天背景用的文字：指令回傳空字串；網址換成「[連結]」；只有連結的訊息回傳空字串。"""
-    text = (text or "").strip()
-    if not text or text.startswith(prefix):
+def attachment_tags(files: list[tuple[str, str | None]], stickers: list[str] = ()) -> list[str]:
+    """附件與貼圖 → 給 AI 看的標記。files 是 (檔名, content_type)。
+    例如 [圖片]、[圖片 ×3]、[影片]、[檔案：報告.pdf]、[貼圖：讚]。"""
+    kinds: dict[str, int] = {}
+    named: list[str] = []
+    for filename, ctype in files:
+        ctype = (ctype or "").lower()
+        if ctype.startswith("image/"):
+            kinds["圖片"] = kinds.get("圖片", 0) + 1
+        elif ctype.startswith("video/"):
+            kinds["影片"] = kinds.get("影片", 0) + 1
+        elif ctype.startswith("audio/"):
+            kinds["音訊"] = kinds.get("音訊", 0) + 1
+        else:
+            named.append(f"[檔案：{filename[:40]}]")
+    tags = [f"[{k}]" if n == 1 else f"[{k} ×{n}]" for k, n in kinds.items()]
+    return tags + named + [f"[貼圖：{s[:20]}]" for s in stickers]
+
+
+def tidy(text: str) -> str:
+    """自訂表情 <:名稱:123> 換成 :名稱:，去頭尾空白。"""
+    return _EMOJI_RE.sub(r":\1:", text or "").strip()
+
+
+def context_text(text: str, prefix: str = "!", tags: list[str] = ()) -> str:
+    """聊天背景用的文字：指令回傳空字串；網址換成「[連結]」；附件／貼圖加上標記。
+    沒有文字也沒有附件（例如只有連結）的訊息回傳空字串。"""
+    text = tidy(text)
+    if text.startswith(prefix):
         return ""
-    if not _URL_RE.sub("", text).strip():
-        return ""
-    return _URL_RE.sub("[連結]", text)
+    words = _URL_RE.sub("[連結]", text) if _URL_RE.sub("", text).strip() else ""
+    return " ".join(x for x in [words, *tags] if x)
 
 
 class Chat(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self._cooldown = commands.CooldownMapping.from_cooldown(1, COOLDOWN_SECONDS, commands.BucketType.user)
+        self._links = LinkPreviewer()
+
+    @staticmethod
+    def _tags(m: discord.Message) -> list[str]:
+        return attachment_tags([(a.filename, a.content_type) for a in m.attachments], [s.name for s in m.stickers])
+
+    def _words(self, m: discord.Message) -> str:
+        """訊息的文字：拿掉標記機器人的部分；其他人的標記顯示成 @名字（不是 <@123> 代碼）。"""
+        text = m.clean_content
+        me = self.bot.user
+        names = {me.name, me.display_name}
+        if m.guild and m.guild.me:
+            names.add(m.guild.me.display_name)
+        for name in sorted(names, key=len, reverse=True):
+            text = text.replace(f"@{name}", "")
+        return tidy(text)
+
+    async def _with_link_previews(self, text: str) -> str:
+        """把一般連結換成 [連結：標題｜摘要]。"""
+        urls = find_urls(text)
+        if not urls:
+            return text
+        previews = await self._links.previews(urls)
+        for url in sorted(urls, key=len, reverse=True):  # 長的先換，避免短網址是長網址的開頭
+            text = text.replace(url, previews.get(url, "[連結]"))
+        return text
 
     def _is_chat_reply(self, m: discord.Message) -> bool:
         """機器人自己的訊息是不是「聊天回覆」：回覆某則一般訊息、純文字、不是固定的系統回覆。
@@ -92,7 +146,7 @@ class Chat(commands.Cog):
         if m.type not in _CHAT_TYPES:
             return ""  # 系統訊息：釘選、加入伺服器…
         if not m.author.bot:
-            return context_text(m.clean_content, self.bot.command_prefix)
+            return context_text(m.clean_content, self.bot.command_prefix, self._tags(m))
         if m.author != me:
             return ""
         if m.interaction_metadata:  # 斜線指令的結果
@@ -168,14 +222,16 @@ class Chat(commands.Cog):
         if find_maps_urls(message.content) or find_social_urls(message.content):
             return  # 地點連結交給 places cog
 
-        text = strip_mentions(message.content, me.id)
+        words, tags = self._words(message), self._tags(message)
         anchor = message  # 問題所在的那則訊息；頻道歷史從它之前開始抓
-        if not text:
+        if not words:
+            # 只標記沒打字（可能附了圖）：把同一人剛剛的上一則當成問題
             prev = await self._previous_from_author(message)
-            if prev is None:
+            if prev is not None:
+                words, tags, anchor = self._words(prev), self._tags(prev) + tags, prev
+            elif not tags:
                 await self._reply(message, MSG_EMPTY)
                 return
-            text, anchor = self._useful_text(prev), prev
         if not self.bot.llm:
             await self._reply(message, MSG_NO_AI)
             return
@@ -185,16 +241,21 @@ class Chat(commands.Cog):
         # 「正在輸入…」只顯示在會回覆的頻道
         typing_in = (self.bot.get_channel(self.bot.config.bot_channel_id) if self._in_places_channel(message)
                      else message.channel)
-        history = await self._history(anchor)
         try:
             if typing_in is None:
-                reply = await self.bot.llm.chat(text, message.author.display_name, history)
+                reply = await self._answer(message, words, tags, anchor)
             else:
                 async with typing_in.typing():
-                    reply = await self.bot.llm.chat(text, message.author.display_name, history)
+                    reply = await self._answer(message, words, tags, anchor)
         except QuotaExceeded:
             reply = MSG_QUOTA
         await self._reply(message, reply or MSG_BUSY)
+
+    async def _answer(self, message: discord.Message, words: str, tags: list[str],
+                      anchor: discord.Message) -> str | None:
+        text = " ".join(x for x in [await self._with_link_previews(words), *tags] if x)
+        history = await self._history(anchor)
+        return await self.bot.llm.chat(text, message.author.display_name, history)
 
 
 async def setup(bot) -> None:

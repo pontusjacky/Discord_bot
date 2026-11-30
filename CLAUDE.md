@@ -32,6 +32,7 @@ services/           # 外部服務邏輯，不 import discord，要能單獨測�
   llm.py            #   從文字抽店名＋城市
   storage.py        #   寫入／查詢／去重
   search.py         #   搜尋語法（且／或）與多語比對
+  links.py          #   聊天用：一般連結 → 標題與摘要（只連公開網址）
 tests/              # 測 services
 deploy/places-bot.service   # systemd 設定
 ```
