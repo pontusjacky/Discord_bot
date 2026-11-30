@@ -48,8 +48,8 @@ CHAT_MAX_OUTPUT_TOKENS = 2048  # 含「思考」的 token；實際回覆長度�
 CHAT_MAX_CHARS = 150  # 聊天回覆字數上限
 CHAT_INPUT_MAX = 500  # 使用者訊息最多送幾個字給 AI
 CHAT_HISTORY_LINE_MAX = 200  # 頻道歷史每則最多帶幾個字
-CHAT_HISTORY_COUNT = 8  # 聊天時帶幾則頻道最近的「有用」訊息當背景
-CHAT_HISTORY_MINUTES = 30  # 只帶這麼多分鐘內的訊息
+CHAT_HISTORY_COUNT = 20  # 聊天時帶幾則頻道最近的「有用」訊息當背景
+CHAT_HISTORY_MINUTES = 60  # 只帶這麼多分鐘內的訊息
 CHAT_PROMPT = f"""你是「漢堡」，朋友群組 Discord 裡的聊天夥伴。你另外有一個工作是記錄大家想去的店家和景點，但聊天時你就是一般的朋友。
 現在有成員標記你聊天，請：
 - 你可以聊任何話題、回答一般知識問題（數學、科學、生活、閒聊等），用簡單易懂的方式說明，直接回答重點。

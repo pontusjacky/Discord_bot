@@ -25,7 +25,7 @@ COOLDOWN_SECONDS = 10  # 同一個人兩次聊天至少間隔幾秒
 HISTORY_COUNT = CHAT_HISTORY_COUNT  # 帶幾則有用的訊息當背景（在 services/llm.py 設定，提示詞會跟著變）
 HISTORY_MINUTES = CHAT_HISTORY_MINUTES  # 只帶這麼多分鐘內的訊息
 PREVIOUS_SECONDS = 120  # 只標記沒打字時，把同一人這麼多秒內的上一則當成問題
-HISTORY_SCAN = 40  # 最多往前翻幾則來湊滿 HISTORY_COUNT 則有用的訊息
+HISTORY_SCAN = HISTORY_COUNT * 3  # 最多往前翻幾則來湊滿 HISTORY_COUNT 則有用的訊息（指令、連結會被略過）
 
 _URL_RE = re.compile(r"https?://\S+")
 _CHAT_TYPES = {discord.MessageType.default, discord.MessageType.reply, discord.MessageType.chat_input_command}
