@@ -55,3 +55,15 @@ def test_clean_url_and_site_label():
     assert site_label("https://foo.com") == "連結"
     assert format_preview("帳號", "內文", "IG 貼文") == "[IG 貼文：帳號｜內文]"
     assert format_preview("", "", "IG 貼文") == "[IG 貼文]"
+
+
+def test_maps_link_with_share_params_is_not_a_post_link():
+    # iPhone 分享的 Maps 短網址帶 ?g_st=ic：只能走 Maps（不用 AI），不能再被當成一般連結交給 AI 猜
+    from services.links import find_post_urls
+    for t in ["https://maps.app.goo.gl/TMJLX5W1osusuV3v7?g_st=ic",
+              "https://maps.app.goo.gl/abc?g_st=iw 好吃",
+              "https://goo.gl/maps/xyz?foo=1",
+              "https://www.google.com/maps/place/x?entry=ttu"]:
+        assert find_post_urls(t) == [], t
+    assert find_post_urls("https://maps.app.goo.gl/a?g_st=ic https://www.instagram.com/p/abc/") == [
+        "https://www.instagram.com/p/abc/"]

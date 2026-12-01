@@ -72,8 +72,9 @@ def _host_in(host: str, domains: tuple[str, ...] | set[str]) -> bool:
 
 def find_post_urls(text: str) -> list[str]:
     """可能在介紹地點的連結：IG、Threads、YouTube、部落格、新聞…（Google Maps 連結另外處理，不算在內）。"""
-    maps = set(find_maps_urls(text or ""))
-    return [u for u in find_urls(text) if u not in maps and not _host_in(_host(u), IGNORED_HOSTS)]
+    # 不能用字串完全相等來排除：手機分享的 Maps 短網址常帶 ?g_st=ic，find_maps_urls 只取到 ? 前面，
+    # 字串不同就會被當成一般連結丟給 AI 亂猜地點。所以逐一檢查「這個網址本身是不是 Maps」
+    return [u for u in find_urls(text) if not find_maps_urls(u) and not _host_in(_host(u), IGNORED_HOSTS)]
 
 
 def clean_url(url: str) -> str:
